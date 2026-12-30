@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 archive.workspace = true
 artwork.workspace = true
+bitchord_connect.workspace = true
 cli.workspace = true
 async-trait.workspace = true
 base64.workspace = true

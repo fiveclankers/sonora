@@ -33,6 +33,7 @@ subsonic = { git = "https://github.com/sonorahq/sonora-core", rev = "2ce43bb9b10
 tidal = { git = "https://github.com/sonorahq/sonora-core", rev = "2ce43bb9b10dbd8dc36df75182c4acb63dde35a1" }
 youtube = { git = "https://github.com/sonorahq/sonora-core", rev = "2ce43bb9b10dbd8dc36df75182c4acb63dde35a1" }
 
+bitchord_connect = { path = "crates/bitchord_connect" }
 cli = { path = "crates/cli" }
 embed = { path = "crates/embed" }
 i18n = { path = "crates/i18n" }
@@ -44,6 +45,7 @@ ui = { path = "crates/ui" }
 views = { path = "crates/views" }
 webview = { path = "crates/webview" }
 
+aes-gcm = "0.11"
 anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.23"
@@ -62,6 +64,9 @@ env_logger = "0.11"
 fastrand = "2.5"
 futures = "0.3"
 fluent-bundle = "0.16"
+getrandom = "0.4"
+hkdf = "0.13"
+hmac = "0.13"
 gpui = { git = "https://github.com/sonorahq/gpui", rev = "322960473c2e42ccb6f4171a7c8c2d74b1e1a11b" }
 gpui_platform = { git = "https://github.com/sonorahq/gpui", rev = "322960473c2e42ccb6f4171a7c8c2d74b1e1a11b", features = [
     "font-kit",
@@ -116,10 +121,13 @@ ksni = { version = "0.3", default-features = false, features = [
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 libc = "0.2"
 log = "0.4"
+mdns-sd = "0.22"
 moka = { version = "0.12", features = ["future", "sync"] }
 mpris-server = "0.10"
 notify = "9.0"
 open = "5.4"
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "precomputed-tables", "std"] }
+percent-encoding = "2.3"
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
@@ -187,8 +195,10 @@ serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 sha2 = "0.11"
 souvlaki = "0.9"
+subtle = "2.6"
 sys-locale = "0.3"
 tempfile = "3.27"
+tokio-tungstenite = "0.30"
 toml_edit = "0.25"
 tray-icon = { version = "0.28", default-features = false }
 unic-langid = { version = "0.9", features = ["macros"] }

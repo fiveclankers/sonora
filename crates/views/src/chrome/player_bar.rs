@@ -21,6 +21,7 @@ use ui::{
 };
 
 use crate::chrome::Chrome;
+use crate::chrome::bitchord_connect::BitChordConnectButton;
 use crate::chrome::panels;
 use crate::chrome::sessions_button::SessionsButton;
 use crate::chrome::timeline::{Released, Timeline};
@@ -126,6 +127,7 @@ pub(crate) struct PlayerBar {
     settings: Entity<AppSettings>,
     track_menu: ItemMenu,
     sessions: Entity<SessionsButton>,
+    bitchord: Entity<BitChordConnectButton>,
     context_menu: Option<(music::Track, Point<Pixels>)>,
     /// The clocks and the seek bar, which follow the position without redrawing the bar.
     timeline: Entity<Timeline>,
@@ -194,6 +196,7 @@ impl PlayerBar {
         let me = cx.entity_id();
         let playlist_scrollbar = cx.new(|_| Scrollbar::inset().watching(me));
         let sessions = cx.new(SessionsButton::new);
+        let bitchord = cx.new(BitChordConnectButton::new);
         let timeline = cx.new(|cx| Timeline::new(playback.clone(), cx));
         // Pointer hover is suspended during a drag, so where the pointer lets go is what says
         // whether it is still on the seek line.
@@ -208,6 +211,7 @@ impl PlayerBar {
             settings,
             track_menu: ItemMenu::new(playlist_scrollbar, cx),
             sessions,
+            bitchord,
             context_menu: None,
             timeline,
             volume: ScrubberState::new("volume"),
@@ -342,7 +346,14 @@ impl PlayerBar {
                 (item, element)
             })
             .collect();
+        if slot == Slot::Player {
+            self.bitchord
+                .update(cx, |button, cx| button.set_muted(slot.muted(), cx));
+        }
         base.children(panels::lay_out(slot, drawn, cx))
+            .when(slot == Slot::Player, |base| {
+                base.child(self.bitchord.clone())
+            })
             .into_any_element()
     }
 
@@ -731,10 +742,13 @@ impl PlayerBar {
                 Slot::PlayerEnd => 1,
                 _ => 2,
             }),
-            false => panels::items(slot, cx)
-                .into_iter()
-                .filter(|item| panels::present(*item, window, cx))
-                .count(),
+            false => {
+                panels::items(slot, cx)
+                    .into_iter()
+                    .filter(|item| panels::present(*item, window, cx))
+                    .count()
+                    + usize::from(slot == Slot::Player)
+            }
         }
     }
 

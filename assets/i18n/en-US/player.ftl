@@ -85,6 +85,25 @@ devices-session-people = { $count ->
     [one] { $count } person in this Session
    *[other] { $count } people in this Session
     }
+bitchord-connect-title = BitChord Connect
+bitchord-connect-detail = Pair with BitChord on your phone over Wi-Fi or Tailscale.
+bitchord-connect-phones-section = Phones
+bitchord-connect-no-phones = No paired phones yet. Scan a QR code or enter an IP address below.
+bitchord-connect-status-connected = Connected
+bitchord-connect-status-remote = Playing on phone
+bitchord-connect-status-offline = Offline
+bitchord-connect-play-on-phone = Play on phone
+bitchord-connect-take-back = Take back to PC
+bitchord-connect-unpair = Unpair phone
+bitchord-connect-qr-section = Pair via QR code
+bitchord-connect-show-qr = Show Pairing QR
+bitchord-connect-hide-qr = Hide QR
+bitchord-connect-verify-title = Confirm pairing with { $name }
+bitchord-connect-verify-detail = Check that this 6-digit code matches the one shown on your phone.
+bitchord-connect-manual-section = Connect by IP or Tailscale
+bitchord-connect-manual-hint = 192.168.1.42:47231
+bitchord-connect-connect = Connect
+bitchord-connect-phone-row = { $name }, { $status }
 fullscreen-artwork = Artwork
 fullscreen-panels = Now playing views
 

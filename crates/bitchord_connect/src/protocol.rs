@@ -1,0 +1,572 @@
+//! Wire protocol types matching `ConnectProtocol.kt` in BitChord Android.
+
+use serde::{Deserialize, Serialize};
+
+pub const VERSION: u32 = 1;
+pub const SERVICE_TYPE: &str = "_bitchord._tcp.local.";
+pub const DEFAULT_PORT: u16 = 47231;
+pub const PATH: &str = "/connect";
+
+/// Tracks either side sends ahead of the playing one; a queue past it is cut.
+pub const QUEUE_AHEAD: usize = 150;
+/// Tracks either side sends behind the playing one so "previous" has somewhere to go.
+pub const QUEUE_BEHIND: usize = 20;
+
+/// Prefix for portable Navidrome track identifiers.
+pub const NAVIDROME_PREFIX: &str = "navidrome:";
+
+/// Returns true for 11-char `[A-Za-z0-9_-]` YouTube video IDs and `navidrome:<non-empty-id>`.
+pub fn is_portable_id(id: &str) -> bool {
+    if parse_navidrome_id(id).is_some() {
+        return true;
+    }
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Extracts the Navidrome song ID from a `navidrome:<id>` identifier.
+pub fn parse_navidrome_id(id: &str) -> Option<&str> {
+    id.strip_prefix(NAVIDROME_PREFIX)
+        .filter(|rest| !rest.is_empty())
+}
+
+/// Formats a Navidrome song ID as a portable Connect track ID.
+pub fn navidrome_track_id(song_id: &str) -> String {
+    format!("{NAVIDROME_PREFIX}{song_id}")
+}
+
+/// Returns the Connect protocol platform string for this build target.
+pub fn current_platform() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// Returns the Connect protocol form factor string for Sonora Desktop.
+pub fn current_form() -> &'static str {
+    "desktop"
+}
+
+fn default_version() -> u32 {
+    VERSION
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn default_repeat() -> String {
+    "off".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_addon_kind() -> String {
+    "addon".to_string()
+}
+
+fn default_alignment() -> String {
+    "start".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t")]
+pub enum ConnectMessage {
+    #[serde(rename = "hello")]
+    Hello(Hello),
+    #[serde(rename = "pair")]
+    PairOffer(PairOffer),
+    #[serde(rename = "ready")]
+    Ready(Ready),
+    #[serde(rename = "error")]
+    ConnectError(ConnectError),
+    #[serde(rename = "ping")]
+    Ping(Ping),
+    #[serde(rename = "pong")]
+    Pong(Pong),
+    #[serde(rename = "state")]
+    State(State),
+    #[serde(rename = "queue")]
+    Queue(Queue),
+    #[serde(rename = "load")]
+    Load(Load),
+    #[serde(rename = "control")]
+    Control(Control),
+    #[serde(rename = "release")]
+    Release(Release),
+    #[serde(rename = "device")]
+    DeviceInfo(DeviceInfo),
+    #[serde(rename = "addonsRequest")]
+    AddonsRequest,
+    #[serde(rename = "addons")]
+    Addons(Addons),
+    #[serde(rename = "favorite")]
+    Favorite(Favorite),
+    #[serde(rename = "lyricsRequest")]
+    LyricsRequest(LyricsRequest),
+    #[serde(rename = "lyrics")]
+    LyricsAnswer(LyricsAnswer),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hello {
+    #[serde(default = "default_version")]
+    pub v: u32,
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub form: String,
+    #[serde(default)]
+    pub app: String,
+    pub nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairOffer {
+    #[serde(rename = "pub")]
+    pub public_key: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ready {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectError {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ping {
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pong {
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectTrack {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub explicit: bool,
+    #[serde(default)]
+    pub video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_youtube_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct State {
+    pub active: bool,
+    pub playing: bool,
+    #[serde(default)]
+    pub buffering: bool,
+    #[serde(default)]
+    pub ended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<ConnectTrack>,
+    #[serde(default)]
+    pub position_ms: i64,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default = "default_one_f32")]
+    pub volume: f32,
+    #[serde(default = "default_repeat")]
+    pub repeat: String,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default = "default_one_f32")]
+    pub rate: f32,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            active: false,
+            playing: false,
+            buffering: false,
+            ended: false,
+            track: None,
+            position_ms: 0,
+            duration_ms: 0,
+            volume: 1.0,
+            repeat: default_repeat(),
+            shuffle: false,
+            rate: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Queue {
+    pub tracks: Vec<ConnectTrack>,
+    pub index: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Load {
+    pub tracks: Vec<ConnectTrack>,
+    pub index: i32,
+    pub position_ms: i64,
+    pub playing: bool,
+    #[serde(default = "default_repeat")]
+    pub repeat: String,
+    #[serde(default)]
+    pub shuffle: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Control {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shuffle: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autoplay: Option<bool>,
+}
+
+impl Control {
+    /// Creates a control command with no optional payload fields.
+    pub fn action(action: impl Into<String>) -> Self {
+        Self {
+            action: action.into(),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Release {
+    #[serde(default = "default_true")]
+    pub stop: bool,
+}
+
+impl Default for Release {
+    fn default() -> Self {
+        Self { stop: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectAddon {
+    pub url: String,
+    pub name: String,
+    #[serde(default = "default_addon_kind")]
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Addons {
+    pub addons: Vec<ConnectAddon>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Favorite {
+    pub id: String,
+    pub liked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsRequest {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub duration_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsAnswer {
+    pub id: String,
+    pub found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub lines: Vec<WireLyricLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireSyllable {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub start_char: i32,
+    pub end_char: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireLyricWord {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+    #[serde(default)]
+    pub syllables: Vec<WireSyllable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireLyricLine {
+    pub time_ms: i64,
+    pub text: String,
+    #[serde(default)]
+    pub words: Vec<WireLyricWord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sung_until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Box<WireLyricLine>>,
+    #[serde(default = "default_alignment")]
+    pub alignment: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_id_validation() {
+        assert!(is_portable_id("dQw4w9WgXcQ"));
+        assert!(is_portable_id("abc_123-XYZ"));
+        assert!(is_portable_id("navidrome:42"));
+        assert!(is_portable_id("navidrome:song-abc_99"));
+        assert_eq!(parse_navidrome_id("navidrome:42"), Some("42"));
+        assert_eq!(parse_navidrome_id("navidrome:"), None);
+        assert_eq!(parse_navidrome_id("dQw4w9WgXcQ"), None);
+        assert_eq!(navidrome_track_id("song1"), "navidrome:song1");
+
+        assert!(!is_portable_id("navidrome:"));
+        assert!(!is_portable_id("local:/music/song.flac"));
+        assert!(!is_portable_id("src:spotify:123"));
+        assert!(!is_portable_id("too_short"));
+        assert!(!is_portable_id("way_too_long_id"));
+        assert!(!is_portable_id("bad!char?id"));
+        assert!(!is_portable_id(""));
+    }
+
+    #[test]
+    fn ready_without_name_matches_crypto_vector_json() {
+        let msg = ConnectMessage::Ready(Ready::default());
+        assert_eq!(serde_json::to_string(&msg).unwrap(), r#"{"t":"ready"}"#);
+    }
+
+    #[test]
+    fn message_json_round_trips_with_t_tag_and_camelcase() {
+        let sample_track = ConnectTrack {
+            id: "dQw4w9WgXcQ".into(),
+            title: "Track".into(),
+            artist: "Artist".into(),
+            artist_id: Some("art1".into()),
+            album: None,
+            album_id: None,
+            duration_ms: Some(212_000),
+            thumbnail: Some("https://example.com/a.jpg".into()),
+            explicit: false,
+            video: false,
+            fallback_youtube_id: Some("abc_123-XYZ".into()),
+        };
+
+        let messages = vec![
+            ConnectMessage::Hello(Hello {
+                v: VERSION,
+                id: "pc-1".into(),
+                name: "Sonora".into(),
+                platform: "linux".into(),
+                form: "desktop".into(),
+                app: "0.55.2".into(),
+                nonce: "AAEC".into(),
+                known: Some(true),
+            }),
+            ConnectMessage::PairOffer(PairOffer {
+                public_key: "BEXX".into(),
+            }),
+            ConnectMessage::Ready(Ready {
+                name: Some("Phone".into()),
+            }),
+            ConnectMessage::ConnectError(ConnectError {
+                code: "declined".into(),
+                message: Some("nope".into()),
+            }),
+            ConnectMessage::Ping(Ping { at: 1234 }),
+            ConnectMessage::Pong(Pong { at: 1234 }),
+            ConnectMessage::State(State {
+                active: true,
+                playing: true,
+                track: Some(sample_track.clone()),
+                position_ms: 5000,
+                duration_ms: 212_000,
+                volume: 0.75,
+                repeat: "all".into(),
+                shuffle: true,
+                rate: 1.0,
+                ..State::default()
+            }),
+            ConnectMessage::Queue(Queue {
+                tracks: vec![sample_track.clone()],
+                index: 0,
+            }),
+            ConnectMessage::Load(Load {
+                tracks: vec![sample_track],
+                index: 0,
+                position_ms: 1000,
+                playing: true,
+                repeat: "off".into(),
+                shuffle: false,
+            }),
+            ConnectMessage::Control(Control {
+                action: "seek".into(),
+                position_ms: Some(42_000),
+                ..Control::default()
+            }),
+            ConnectMessage::Release(Release { stop: true }),
+            ConnectMessage::DeviceInfo(DeviceInfo {
+                name: "Desk".into(),
+            }),
+            ConnectMessage::AddonsRequest,
+            ConnectMessage::Addons(Addons {
+                addons: vec![ConnectAddon {
+                    url: "https://addon.test".into(),
+                    name: "Addon".into(),
+                    kind: "addon".into(),
+                }],
+            }),
+            ConnectMessage::Favorite(Favorite {
+                id: "navidrome:99".into(),
+                liked: true,
+            }),
+            ConnectMessage::LyricsRequest(LyricsRequest {
+                id: "dQw4w9WgXcQ".into(),
+                title: "Track".into(),
+                artist: "Artist".into(),
+                duration_ms: 212_000,
+                album: Some("Album".into()),
+            }),
+            ConnectMessage::LyricsAnswer(LyricsAnswer {
+                id: "dQw4w9WgXcQ".into(),
+                found: true,
+                source: Some("musixmatch".into()),
+                label: Some("Musixmatch".into()),
+                lines: vec![WireLyricLine {
+                    time_ms: 1000,
+                    text: "hello".into(),
+                    words: vec![WireLyricWord {
+                        start_ms: 1000,
+                        end_ms: 1500,
+                        text: "hello".into(),
+                        syllables: vec![WireSyllable {
+                            start_ms: 1000,
+                            end_ms: 1500,
+                            start_char: 0,
+                            end_char: 5,
+                        }],
+                    }],
+                    sung_until_ms: Some(1500),
+                    background: None,
+                    alignment: "start".into(),
+                }],
+            }),
+        ];
+
+        for msg in messages {
+            let json = serde_json::to_string(&msg).unwrap();
+            let decoded: ConnectMessage = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, msg, "round-trip failed for {json}");
+        }
+
+        // Verify exact tag names and camelCase keys expected by Kotlin.
+        assert_eq!(
+            serde_json::to_string(&ConnectMessage::AddonsRequest).unwrap(),
+            r#"{"t":"addonsRequest"}"#
+        );
+        let pair_json = serde_json::to_string(&ConnectMessage::PairOffer(PairOffer {
+            public_key: "BEXX".into(),
+        }))
+        .unwrap();
+        assert_eq!(pair_json, r#"{"t":"pair","pub":"BEXX"}"#);
+        let control_json = serde_json::to_string(&ConnectMessage::Control(Control {
+            action: "seek".into(),
+            position_ms: Some(123),
+            ..Control::default()
+        }))
+        .unwrap();
+        assert_eq!(
+            control_json,
+            r#"{"t":"control","action":"seek","positionMs":123}"#
+        );
+        let state_parsed: ConnectMessage = serde_json::from_str(
+            r#"{"t":"state","active":true,"playing":false,"unknownFutureKey":42}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            state_parsed,
+            ConnectMessage::State(State {
+                active: true,
+                playing: false,
+                ..
+            })
+        ));
+    }
+}

@@ -4,6 +4,7 @@ mod ai_filter;
 mod artist;
 mod artist_songs;
 mod autostart;
+mod bitchord;
 mod challenge;
 mod comments;
 mod contributors;
@@ -68,6 +69,11 @@ pub use archive::stations::{Keeper, Listed};
 pub use artist::{ArtistDetail, ArtistDetailEvent};
 pub use artist_songs::ArtistSongs;
 pub use autostart::Autostart;
+pub use bitchord::{BitChordConnect, ConnectedPhone};
+pub use bitchord_connect::{
+    Control as BitChordControl, PairedPhone, PairingQr, Queue as BitChordQueue,
+    State as BitChordState,
+};
 pub use comments::{Comments, CommentsState};
 pub use contributors::{Contributor, Contributors};
 pub use control::Control;
@@ -312,6 +318,7 @@ pub struct Sonora {
     pub session: Entity<Session>,
     /// Reads the page of the link the pointer rests on before it is pressed.
     pub ahead: Entity<Ahead>,
+    pub bitchord: Entity<BitChordConnect>,
     pub control: Entity<Control>,
     /// The comments on the song playing, for the right sidebar's Comments panel.
     pub comments: Entity<Comments>,
@@ -556,6 +563,15 @@ pub fn init(
     let links = cx.new(|cx| Links::new(session.clone(), devices.clone(), settings.clone(), cx));
     let ahead = cx.new(|cx| Ahead::new(session.clone(), library.clone(), cx));
     let control = cx.new(|cx| Control::new(session.clone(), playback.clone(), library.clone(), cx));
+    let bitchord = cx.new(|cx| {
+        BitChordConnect::new(
+            session.clone(),
+            playback.clone(),
+            queue.clone(),
+            io.clone(),
+            cx,
+        )
+    });
     discord::attach(
         playback.clone(),
         settings.clone(),
@@ -568,6 +584,7 @@ pub fn init(
 
     cx.set_global(Sonora {
         ahead,
+        bitchord,
         sponsorblock,
         ai_filter,
         session,

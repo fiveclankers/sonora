@@ -1,0 +1,219 @@
+name: Fork Release (Linux + Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag to publish (e.g. v0.55.2-fork.1)
+        type: string
+        default: v0.55.2-fork.1
+      publish_release:
+        description: Publish AppImage + Windows installer to GitHub Releases
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  linux-appimage:
+    name: Linux x86_64 AppImage
+    runs-on: ubuntu-22.04
+    env:
+      ARCH: x86_64
+      TARGET: x86_64-unknown-linux-gnu
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake jq \
+            patchelf file desktop-file-utils \
+            libasound2-dev libfontconfig1-dev libfreetype-dev libsqlite3-0 \
+            libx11-dev libxcb1-dev libxcursor-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libdbus-1-dev
+
+      - name: Set up Rust toolchain
+        run: rustup toolchain install && rustup target add "$TARGET"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x86_64
+
+      - name: Run bitchord_connect tests
+        run: cargo test --locked -p bitchord_connect
+
+      - name: Build Sonora release binary
+        run: cargo build --release --locked --package sonora --target "$TARGET"
+
+      - name: Fetch pinned AppImage tools
+        run: |
+          set -euo pipefail
+          base=https://github.com
+          curl -fsSL -o linuxdeploy "$base/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-$ARCH.AppImage"
+          curl -fsSL -o appimagetool "$base/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$ARCH.AppImage"
+          curl -fsSL -o runtime "$base/AppImage/type2-runtime/releases/download/20251108/runtime-$ARCH"
+          sums="c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d  linuxdeploy
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime"
+          sha256sum --check --strict <<<"$sums"
+          chmod +x linuxdeploy appimagetool
+
+      - name: Package AppImage
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          NUMBER="${TAG#v}"
+          mkdir -p AppDir/usr/bin AppDir/usr/share/icons desktop dist
+          cp "target/$TARGET/release/sonora" AppDir/usr/bin/sonora
+          chmod +x AppDir/usr/bin/sonora
+          jq -n --arg version "$NUMBER" --arg channel "stable" --arg commit "$GITHUB_SHA" \
+            '{version: $version, channel: $channel, commit: $commit}' > AppDir/usr/bin/sonora-build.json
+
+          cp -R assets/linux/icons/hicolor AppDir/usr/share/icons/
+          homepage="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          cp assets/linux/sonora.desktop desktop/sonora.desktop
+          {
+            echo "X-AppImage-Name=Sonora"
+            echo "X-AppImage-Arch=$ARCH"
+            echo "X-AppImage-Homepage=$homepage"
+            echo "X-AppImage-Version=$NUMBER"
+          } >> desktop/sonora.desktop
+          desktop-file-validate desktop/sonora.desktop
+
+          ./linuxdeploy \
+            --appdir AppDir \
+            --executable AppDir/usr/bin/sonora \
+            --desktop-file desktop/sonora.desktop \
+            --icon-file assets/linux/sonora.svg
+
+          cp assets/linux/icons/hicolor/256x256/apps/sonora.png AppDir/sonora.png
+          rm -f AppDir/usr/lib/libvulkan.so.1*
+          scripts/install-licenses.sh AppDir/usr/share/doc/sonora
+
+          image="sonora-$TAG-$ARCH.AppImage"
+          env -u VERSION ./appimagetool --runtime-file runtime AppDir "dist/$image"
+          cp "target/$TARGET/release/sonora" "dist/sonora-$TAG-$TARGET"
+          ls -lh dist/
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonora-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  windows-installer:
+    name: Windows x86_64 Installer
+    runs-on: windows-latest
+    env:
+      TARGET: x86_64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0
+        with:
+          drive-size: 40GB
+
+      - name: Point target directory at Dev Drive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:DEV_DRIVE/target" | Out-Null
+          New-Item -ItemType Junction -Path target -Target "$env:DEV_DRIVE/target" | Out-Null
+
+      - name: Set up Rust toolchain
+        shell: bash
+        run: rustup toolchain install && rustup target add "$TARGET"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+
+      - name: Run bitchord_connect tests
+        shell: bash
+        run: cargo test --locked -p bitchord_connect
+
+      - name: Build Sonora Windows release binary
+        shell: bash
+        run: cargo build --release --locked --package sonora --target "$TARGET"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Stage licenses
+        shell: bash
+        run: scripts/install-licenses.sh target/licenses
+
+      - name: Build Windows installer
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.release_tag }}
+          SONORA_ARCH: x64
+          SONORA_SETUP: Sonora-Setup
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exePath = "dist/sonora-$env:TAG-$env:TARGET.exe"
+          Copy-Item "target/$env:TARGET/release/sonora.exe" $exePath
+
+          $number = $env:TAG.TrimStart("v")
+          if ($number -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
+            $number = "0.55.2"
+          }
+          $env:SONORA_VERSION = $number
+          @{ version = $number; channel = "stable"; commit = $env:GITHUB_SHA } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM build.json
+          $env:SONORA_BUILD_METADATA = (Resolve-Path build.json).Path
+          $env:SONORA_EXE = (Resolve-Path $exePath).Path
+          $env:SONORA_DIST = (Resolve-Path "dist").Path
+          $env:SONORA_LICENSES = (Resolve-Path "target/licenses").Path
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "packaging/windows/sonora.iss"
+          Get-ChildItem dist
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonora-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [linux-appimage, windows-installer]
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          cd release-files
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" * -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" * -R "$GITHUB_REPOSITORY" \
+              --title "Sonora Fork ${TAG}" \
+              --notes "Personal fork with native BitChord Connect (QR pairing, manual/Tailscale IP, mDNS, and automatic Navidrome/YouTube provider-switching handoff)."
+          fi

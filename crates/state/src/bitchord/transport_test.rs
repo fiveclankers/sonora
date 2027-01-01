@@ -1,10 +1,20 @@
 //! Drive the same Playback entity used by the player bar, with the network
 //! boundary replaced by in-memory channels. No provider login or phone needed.
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use async_trait::async_trait;
 use bitchord_connect::ConnectCommand;
 use gpui::{AppContext as _, TestAppContext, TestBackgroundExecutorExt as _};
-use music::{InputSource, MusicProvider, PromptSink, ProviderSession, SignIn};
+use music::features::IsrcLookup;
+use music::{
+    Album, AlbumDetail, Artist, ArtistProfile, ArtistRef, Credit, Encoding, Features, InputSource,
+    Isrc, MediaKind, MusicApi, MusicProvider, Normalisation, PlaybackConfig,
+    PlaybackEvent as BackendEvent, PlaybackEvents, PlaybackFactory, Player, Playlist,
+    PlaylistDetail, PromptSink, ProviderSession, SavedArtist, Shape, SignIn, Track, TrackId,
+    TrackSignal, Unplayable, UserProfile,
+};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -12,7 +22,7 @@ use crate::{AppSettings, Devices, Equalizer, Library, QueuePosition};
 
 struct Offline(&'static str);
 
-#[async_trait::async_trait]
+#[async_trait]
 impl MusicProvider for Offline {
     fn name(&self) -> &'static str {
         self.0
@@ -38,6 +48,534 @@ impl MusicProvider for Offline {
         anyhow::bail!("offline")
     }
     fn sign_out(&self) {}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PlayerAction {
+    Load(String, Duration),
+    Seek(Duration),
+    Play,
+    Pause,
+    Stop,
+}
+
+#[derive(Default)]
+struct EngineLog {
+    actions: Mutex<Vec<PlayerAction>>,
+    fail_ids: Mutex<HashSet<String>>,
+}
+
+impl EngineLog {
+    fn record(&self, action: PlayerAction) {
+        self.actions.lock().unwrap().push(action);
+    }
+
+    fn take(&self) -> Vec<PlayerAction> {
+        std::mem::take(&mut *self.actions.lock().unwrap())
+    }
+
+    fn take_loads(&self) -> Vec<(String, Duration)> {
+        self.take()
+            .into_iter()
+            .filter_map(|action| match action {
+                PlayerAction::Load(id, at) => Some((id, at)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn fail_on(&self, id: &str) {
+        self.fail_ids.lock().unwrap().insert(id.to_owned());
+    }
+}
+
+struct FakePlayer {
+    log: Arc<EngineLog>,
+    events: mpsc::UnboundedSender<BackendEvent>,
+    current: Mutex<Option<TrackId>>,
+    encoding: Encoding,
+}
+
+impl Player for FakePlayer {
+    fn load(&self, track_id: &TrackId, at: Duration, _seamless: bool) -> anyhow::Result<()> {
+        let raw = track_id.to_string();
+        self.log.record(PlayerAction::Load(raw.clone(), at));
+        *self.current.lock().unwrap() = Some(track_id.clone());
+        if self.log.fail_ids.lock().unwrap().contains(&raw) {
+            let _ = self.events.send(BackendEvent::Unavailable {
+                id: Some(track_id.clone()),
+                cause: Unplayable::Failed,
+            });
+            return Ok(());
+        }
+        let _ = self.events.send(BackendEvent::Signal {
+            id: track_id.clone(),
+            track: TrackSignal {
+                encoding: Some(self.encoding),
+                converted: None,
+                rate: 44_100,
+                channels: 2,
+                normalisation: Normalisation::Off,
+                direct: false,
+            },
+        });
+        let _ = self.events.send(BackendEvent::Playing {
+            id: Some(track_id.clone()),
+            at,
+        });
+        Ok(())
+    }
+
+    fn load_paused_at(&self, track_id: &TrackId, at: Duration) -> anyhow::Result<()> {
+        *self.current.lock().unwrap() = Some(track_id.clone());
+        let _ = self.events.send(BackendEvent::Paused {
+            id: Some(track_id.clone()),
+            at,
+        });
+        Ok(())
+    }
+
+    fn preload(&self, _track_id: &TrackId, _segue: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn play(&self) {
+        self.log.record(PlayerAction::Play);
+        if let Some(id) = self.current.lock().unwrap().clone() {
+            let _ = self.events.send(BackendEvent::Playing {
+                id: Some(id),
+                at: Duration::ZERO,
+            });
+        }
+    }
+
+    fn pause(&self) {
+        self.log.record(PlayerAction::Pause);
+        if let Some(id) = self.current.lock().unwrap().clone() {
+            let _ = self.events.send(BackendEvent::Paused {
+                id: Some(id),
+                at: Duration::ZERO,
+            });
+        }
+    }
+
+    fn stop(&self) {
+        self.log.record(PlayerAction::Stop);
+    }
+
+    fn seek(&self, position: Duration) {
+        self.log.record(PlayerAction::Seek(position));
+        if let Some(id) = self.current.lock().unwrap().clone() {
+            let _ = self.events.send(BackendEvent::Seeked {
+                id: Some(id),
+                at: position,
+            });
+        }
+    }
+
+    fn set_gain(&self, _gain: f32) {}
+}
+
+struct FakeEvents(mpsc::UnboundedReceiver<BackendEvent>);
+
+#[async_trait]
+impl PlaybackEvents for FakeEvents {
+    async fn next(&mut self) -> Option<BackendEvent> {
+        self.0.recv().await
+    }
+}
+
+struct FakeFactory {
+    log: Arc<EngineLog>,
+    encoding: Encoding,
+}
+
+impl PlaybackFactory for FakeFactory {
+    fn start(&self, _config: PlaybackConfig) -> (Box<dyn Player>, Box<dyn PlaybackEvents>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Box::new(FakePlayer {
+                log: self.log.clone(),
+                events: tx,
+                current: Mutex::new(None),
+                encoding: self.encoding,
+            }),
+            Box::new(FakeEvents(rx)),
+        )
+    }
+}
+
+struct FakeApi {
+    tracks: HashMap<String, Track>,
+    isrc_map: HashMap<String, Vec<Track>>,
+    search_results: Vec<Track>,
+}
+
+impl FakeApi {
+    fn new(tracks: Vec<Track>) -> Self {
+        let mut by_id = HashMap::new();
+        let mut by_isrc: HashMap<String, Vec<Track>> = HashMap::new();
+        for track in &tracks {
+            if let Some(id) = track.provider_id() {
+                by_id.insert(id.to_owned(), track.clone());
+            }
+            if let Some(isrc) = track.meta.isrc.as_deref().and_then(Isrc::read) {
+                by_isrc
+                    .entry(isrc.as_str().to_owned())
+                    .or_default()
+                    .push(track.clone());
+            }
+        }
+        Self {
+            tracks: by_id,
+            isrc_map: by_isrc,
+            search_results: tracks,
+        }
+    }
+}
+
+#[async_trait]
+impl IsrcLookup for FakeApi {
+    async fn by_isrc(&self, isrc: &Isrc) -> anyhow::Result<Vec<Track>> {
+        Ok(self
+            .isrc_map
+            .get(isrc.as_str())
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+#[async_trait]
+impl MusicApi for FakeApi {
+    fn share_url(&self, _kind: MediaKind, _id: &str) -> Option<String> {
+        None
+    }
+    async fn profile(&self) -> anyhow::Result<UserProfile> {
+        Ok(UserProfile {
+            id: "user".into(),
+            display_name: "User".into(),
+            ..UserProfile::default()
+        })
+    }
+    async fn artist(&self, _artist_id: &str) -> anyhow::Result<Artist> {
+        anyhow::bail!("unused")
+    }
+    async fn artist_profile(&self, _artist_id: &str) -> anyhow::Result<ArtistProfile> {
+        anyhow::bail!("unused")
+    }
+    async fn artist_images(&self, _ids: Vec<String>) -> anyhow::Result<HashMap<String, String>> {
+        Ok(HashMap::new())
+    }
+    async fn saved_tracks(&self) -> anyhow::Result<Vec<Track>> {
+        Ok(Vec::new())
+    }
+    async fn set_track_saved(&self, _track_id: &str, _saved: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn track(&self, track_id: &str) -> anyhow::Result<Track> {
+        if track_id == "slow-lookup" {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        self.tracks
+            .get(track_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing track {track_id}"))
+    }
+    async fn credits(&self, _track_id: &str) -> anyhow::Result<Vec<Credit>> {
+        Ok(Vec::new())
+    }
+    async fn playlists(&self) -> anyhow::Result<Vec<Playlist>> {
+        Ok(Vec::new())
+    }
+    async fn create_playlist(&self, _name: &str) -> anyhow::Result<String> {
+        anyhow::bail!("unused")
+    }
+    async fn rename_playlist(&self, _playlist_id: &str, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn delete_playlist(&self, _playlist_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn remove_playlist_from_library(&self, _playlist_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn add_playlist_to_library(&self, _playlist_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn add_track_to_playlist(
+        &self,
+        _playlist_id: &str,
+        _track_id: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn remove_track_from_playlist(
+        &self,
+        _playlist_id: &str,
+        _track_id: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn saved_albums(&self) -> anyhow::Result<Vec<Album>> {
+        Ok(Vec::new())
+    }
+    async fn set_album_saved(&self, _album_id: &str, _saved: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn saved_artists(&self) -> anyhow::Result<Vec<SavedArtist>> {
+        Ok(Vec::new())
+    }
+    async fn set_artist_saved(&self, _artist_id: &str, _saved: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn album(&self, _album_id: &str) -> anyhow::Result<AlbumDetail> {
+        anyhow::bail!("unused")
+    }
+    async fn album_tracks(&self, _album_id: &str) -> anyhow::Result<Vec<Track>> {
+        Ok(Vec::new())
+    }
+    async fn playlist(&self, _playlist_id: &str) -> anyhow::Result<PlaylistDetail> {
+        anyhow::bail!("unused")
+    }
+    async fn playlist_tracks(&self, _playlist_id: &str) -> anyhow::Result<Vec<Track>> {
+        Ok(Vec::new())
+    }
+    async fn playlist_covers(
+        &self,
+        _playlist_id: &str,
+        _wanted: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    async fn search(&self, _query: &str) -> anyhow::Result<Vec<Track>> {
+        Ok(self.search_results.clone())
+    }
+}
+
+struct FakeProvider {
+    slug: &'static str,
+    name: &'static str,
+    stored: bool,
+    public_art: bool,
+    supports_isrc: bool,
+    api: Arc<FakeApi>,
+    factory: Arc<FakeFactory>,
+}
+
+impl FakeProvider {
+    fn new(
+        slug: &'static str,
+        name: &'static str,
+        stored: bool,
+        supports_isrc: bool,
+        encoding: Encoding,
+        tracks: Vec<Track>,
+    ) -> (Arc<Self>, Arc<EngineLog>) {
+        let log = Arc::new(EngineLog::default());
+        let provider = Arc::new(Self {
+            slug,
+            name,
+            stored,
+            public_art: slug != SUBSONIC_SLUG,
+            supports_isrc,
+            api: Arc::new(FakeApi::new(tracks)),
+            factory: Arc::new(FakeFactory {
+                log: log.clone(),
+                encoding,
+            }),
+        });
+        (provider, log)
+    }
+}
+
+#[async_trait]
+impl MusicProvider for FakeProvider {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn slug(&self) -> &'static str {
+        self.slug
+    }
+    fn sign_in_options(&self) -> Vec<SignIn> {
+        vec![]
+    }
+    fn stored(&self) -> bool {
+        self.stored
+    }
+    fn public_art(&self) -> bool {
+        self.public_art
+    }
+    async fn restore(&self) -> anyhow::Result<Option<ProviderSession>> {
+        if !self.stored {
+            return Ok(None);
+        }
+        let mut features = Features::default();
+        if self.supports_isrc {
+            features = features.with::<dyn IsrcLookup>(self.api.clone());
+        }
+        Ok(Some(ProviderSession {
+            profile: UserProfile {
+                id: format!("user-{}", self.slug),
+                display_name: self.name.to_owned(),
+                ..UserProfile::default()
+            },
+            api: self.api.clone(),
+            playback: self.factory.clone(),
+            shape: Shape::Saved,
+            authenticated: true,
+            features,
+        }))
+    }
+    async fn sign_in(
+        &self,
+        _: SignIn,
+        _: PromptSink,
+        _: InputSource,
+    ) -> anyhow::Result<ProviderSession> {
+        anyhow::bail!("unused")
+    }
+    fn sign_out(&self) {}
+}
+
+fn catalog_track(id: &str, title: &str, artist: &str, secs: u64, isrc: Option<&str>) -> Track {
+    let mut meta = music::Meta::default();
+    if let Some(isrc) = isrc {
+        meta.edit(|m| m.isrc = Some(isrc.to_owned()));
+    }
+    Track {
+        id: Some(TrackId::Provider(id.to_owned())),
+        name: title.to_owned(),
+        playable: true,
+        artists: artist.into(),
+        artist_refs: vec![ArtistRef {
+            name: artist.to_owned(),
+            ..ArtistRef::default()
+        }]
+        .into(),
+        duration: Duration::from_secs(secs),
+        cover: Some("https://example.com/art.jpg".into()),
+        meta,
+        ..Track::default()
+    }
+}
+
+fn wire_track(
+    id: &str,
+    title: &str,
+    artist: &str,
+    secs: u64,
+    fallback_youtube_id: Option<&str>,
+    isrc: Option<&str>,
+) -> ConnectTrack {
+    ConnectTrack {
+        id: id.into(),
+        title: title.into(),
+        artist: artist.into(),
+        artist_id: None,
+        album: None,
+        album_id: None,
+        duration_ms: Some((secs * 1000) as i64),
+        thumbnail: None,
+        explicit: false,
+        video: false,
+        fallback_youtube_id: fallback_youtube_id.map(str::to_owned),
+        isrc: isrc.map(str::to_owned),
+    }
+}
+
+fn drain_async(cx: &mut TestAppContext) {
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(15));
+        cx.executor().advance_clock(Duration::from_millis(35));
+        cx.run_until_parked();
+    }
+}
+
+struct Harness {
+    _root: tempfile::TempDir,
+    settings: Entity<AppSettings>,
+    session: Entity<Session>,
+    playback: Entity<Playback>,
+    _connect: Entity<BitChordConnect>,
+    events: mpsc::UnboundedSender<ConnectEvent>,
+    commands: mpsc::UnboundedReceiver<ConnectCommand>,
+}
+
+impl Harness {
+    fn new(
+        initial_provider: &'static str,
+        prefer_apple: bool,
+        providers: Vec<Arc<dyn MusicProvider>>,
+        cx: &mut TestAppContext,
+    ) -> Self {
+        cx.executor().allow_parking();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = tempfile::tempdir().unwrap();
+        let io = Io::new().unwrap();
+        cx.update(|cx| cx.set_global(io.clone()));
+        let settings = cx.new(|cx| {
+            let mut settings = AppSettings::kept_in(root.path());
+            settings.set_provider(Some(initial_provider), cx);
+            settings.set_prefer_apple_over_youtube(prefer_apple, cx);
+            settings
+        });
+        let session = cx.new(|cx| {
+            Session::new(
+                providers,
+                Arc::new(Offline("local")),
+                settings.clone(),
+                io.clone(),
+                cx,
+            )
+        });
+        let queue = cx.new(|cx| Queue::new(session.clone(), settings.clone(), cx));
+        let eq = cx.new(|cx| Equalizer::new(settings.clone(), cx));
+        let playback =
+            cx.new(|cx| Playback::new(session.clone(), queue.clone(), settings.clone(), &eq, cx));
+        let (handle, commands) = ConnectHandle::channel();
+        let (events, rx) = mpsc::unbounded_channel();
+        let connect = cx.new(|cx| {
+            BitChordConnect::with_transport(
+                session.clone(),
+                playback.clone(),
+                queue,
+                settings.clone(),
+                io,
+                Ok((handle, rx)),
+                cx,
+            )
+        });
+        session.update(cx, |s, cx| s.restore(cx));
+        drain_async(cx);
+        events
+            .send(ConnectEvent::Connected {
+                peer_id: "phone".into(),
+                peer_name: "Aria".into(),
+                platform: "android".into(),
+                form: "phone".into(),
+                host: "127.0.0.1".into(),
+                port: 47231,
+            })
+            .unwrap();
+        drain_async(cx);
+        Self {
+            _root: root,
+            settings,
+            session,
+            playback,
+            _connect: connect,
+            events,
+            commands,
+        }
+    }
+
+    fn drain_commands(&mut self) -> Vec<ConnectCommand> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = self.commands.try_recv() {
+            out.push(cmd);
+        }
+        out
+    }
 }
 
 #[gpui::test]
@@ -78,7 +616,7 @@ fn main_player_steers_one_phone_across_seeks_and_track_changes(cx: &mut TestAppC
             playback.clone(),
             queue.clone(),
             library,
-            settings,
+            settings.clone(),
             session.clone(),
             io.clone(),
             cx,
@@ -87,7 +625,15 @@ fn main_player_steers_one_phone_across_seeks_and_track_changes(cx: &mut TestAppC
     let (handle, mut commands) = ConnectHandle::channel();
     let (events, rx) = mpsc::unbounded_channel();
     let connect = cx.new(|cx| {
-        BitChordConnect::with_transport(session, playback.clone(), queue, io, Ok((handle, rx)), cx)
+        BitChordConnect::with_transport(
+            session,
+            playback.clone(),
+            queue,
+            settings,
+            io,
+            Ok((handle, rx)),
+            cx,
+        )
     });
     devices.update(cx, |d, cx| d.follow_phone(&connect, cx));
     let connected = ConnectEvent::Connected {
@@ -184,5 +730,913 @@ fn main_player_steers_one_phone_across_seeks_and_track_changes(cx: &mut TestAppC
     cx.run_until_parked();
     playback.update(cx, |p, cx| {
         assert_eq!(p.shown_time(cx).0, Duration::from_millis(35200))
+    });
+}
+
+#[gpui::test]
+fn connect_youtube_queue_respects_opt_in_and_preserves_seek_control_and_fallback(
+    cx: &mut TestAppContext,
+) {
+    let yt_matched = catalog_track(
+        "dQw4w9WgXcQ",
+        "Never Gonna Give You Up",
+        "Rick Astley",
+        213,
+        None,
+    );
+    let yt_unmatched = catalog_track(
+        "abc_123-XYZ",
+        "Never Gonna Give You Up (Nightcore Remix)",
+        "Rick Astley",
+        170,
+        None,
+    );
+    let apple_song = catalog_track(
+        "1440857781",
+        "Never Gonna Give You Up",
+        "Rick Astley",
+        213,
+        Some("GBARL9300135"),
+    );
+
+    let (yt, yt_log) = FakeProvider::new(
+        YOUTUBE_SLUG,
+        "YouTube Music",
+        true,
+        false,
+        Encoding::Opus { kbps: 128 },
+        vec![yt_matched, yt_unmatched],
+    );
+    let (apple, apple_log) = FakeProvider::new(
+        APPLE_SLUG,
+        "Apple Music",
+        true,
+        true,
+        Encoding::Aac { kbps: 256 },
+        vec![apple_song],
+    );
+
+    // 1. With opt-in OFF, incoming YouTube queue plays directly on YouTube (Apple untouched).
+    let mut h = Harness::new(YOUTUBE_SLUG, false, vec![yt, apple], cx);
+    h.drain_commands();
+    let load = Load {
+        tracks: vec![
+            wire_track(
+                "dQw4w9WgXcQ",
+                "Never Gonna Give You Up",
+                "Rick Astley - Topic",
+                213,
+                None,
+                Some("GBARL9300135"),
+            ),
+            wire_track(
+                "abc_123-XYZ",
+                "Never Gonna Give You Up (Nightcore Remix)",
+                "Rick Astley",
+                170,
+                None,
+                None,
+            ),
+        ],
+        index: 0,
+        position_ms: 42_000,
+        playing: true,
+        repeat: "off".into(),
+        shuffle: false,
+        scrobble: None,
+    };
+    h.events
+        .send(ConnectEvent::PeerLoad {
+            peer_id: "phone".into(),
+            load: load.clone(),
+        })
+        .unwrap();
+    drain_async(cx);
+    assert!(yt_log.take().contains(&PlayerAction::Load(
+        "dQw4w9WgXcQ".into(),
+        Duration::from_secs(42)
+    )));
+    assert!(apple_log.take().is_empty());
+
+    // 2. Turn opt-in ON: incoming YouTube load upgrades to Apple Music AAC preserving position,
+    //    publishes apple:<digits> + fallbackYoutubeId + isrc, and forwards seek/pause/play!
+    h.settings
+        .update(cx, |s, cx| s.set_prefer_apple_over_youtube(true, cx));
+    h.drain_commands();
+    h.events
+        .send(ConnectEvent::PeerLoad {
+            peer_id: "phone".into(),
+            load,
+        })
+        .unwrap();
+    drain_async(cx);
+    assert!(apple_log.take().contains(&PlayerAction::Load(
+        "1440857781".into(),
+        Duration::from_secs(42)
+    )));
+    assert!(yt_log.take_loads().is_empty());
+
+    let published = h.drain_commands();
+    let latest_state = published.iter().rev().find_map(|cmd| match cmd {
+        ConnectCommand::SendState(state) => Some(state),
+        _ => None,
+    });
+    let state_track = latest_state
+        .and_then(|s| s.track.as_ref())
+        .expect("published state track");
+    assert_eq!(state_track.id, "apple:1440857781");
+    assert_eq!(
+        state_track.fallback_youtube_id.as_deref(),
+        Some("dQw4w9WgXcQ")
+    );
+    assert_eq!(state_track.isrc.as_deref(), Some("GBARL9300135"));
+
+    // Signal path reports Apple AAC 256 kbps for the substituted track.
+    h.playback.read_with(cx, |p, _| {
+        let signal = p.track_signal().flatten().expect("aac signal");
+        assert_eq!(signal.encoding, Some(Encoding::Aac { kbps: 256 }));
+    });
+
+    // Remote seek and pause from Aria control the Apple engine directly.
+    h.events
+        .send(ConnectEvent::PeerControl {
+            peer_id: "phone".into(),
+            control: WireControl {
+                position_ms: Some(90_000),
+                ..WireControl::action("seek")
+            },
+        })
+        .unwrap();
+    h.events
+        .send(ConnectEvent::PeerControl {
+            peer_id: "phone".into(),
+            control: WireControl::action("pause"),
+        })
+        .unwrap();
+    drain_async(cx);
+    let actions = apple_log.take();
+    assert!(actions.contains(&PlayerAction::Seek(Duration::from_secs(90))));
+    assert!(actions.contains(&PlayerAction::Pause));
+
+    // 3. Jump to the unmatched Nightcore remix in the same queue -> falls back cleanly to YouTube!
+    h.events
+        .send(ConnectEvent::PeerControl {
+            peer_id: "phone".into(),
+            control: WireControl {
+                id: Some("abc_123-XYZ".into()),
+                index: Some(1),
+                ..WireControl::action("jump")
+            },
+        })
+        .unwrap();
+    drain_async(cx);
+    assert!(
+        yt_log
+            .take()
+            .contains(&PlayerAction::Load("abc_123-XYZ".into(), Duration::ZERO))
+    );
+    assert!(
+        !apple_log
+            .take()
+            .iter()
+            .any(|a| matches!(a, PlayerAction::Load(..)))
+    );
+}
+
+#[gpui::test]
+fn runtime_apple_playback_failure_falls_back_to_youtube_at_position(cx: &mut TestAppContext) {
+    let yt_song = catalog_track(
+        "dQw4w9WgXcQ",
+        "Never Gonna Give You Up",
+        "Rick Astley",
+        213,
+        None,
+    );
+    let apple_song = catalog_track(
+        "1440857781",
+        "Never Gonna Give You Up",
+        "Rick Astley",
+        213,
+        Some("GBARL9300135"),
+    );
+
+    let (yt, yt_log) = FakeProvider::new(
+        YOUTUBE_SLUG,
+        "YouTube Music",
+        true,
+        false,
+        Encoding::Opus { kbps: 128 },
+        vec![yt_song],
+    );
+    let (apple, apple_log) = FakeProvider::new(
+        APPLE_SLUG,
+        "Apple Music",
+        true,
+        true,
+        Encoding::Aac { kbps: 256 },
+        vec![apple_song],
+    );
+    // Simulate Widevine/stream failure when Apple engine attempts to play the matched track.
+    apple_log.fail_on("1440857781");
+
+    let mut h = Harness::new(YOUTUBE_SLUG, true, vec![yt, apple], cx);
+    h.drain_commands();
+    h.events
+        .send(ConnectEvent::PeerLoad {
+            peer_id: "phone".into(),
+            load: Load {
+                tracks: vec![wire_track(
+                    "dQw4w9WgXcQ",
+                    "Never Gonna Give You Up",
+                    "Rick Astley",
+                    213,
+                    None,
+                    Some("GBARL9300135"),
+                )],
+                index: 0,
+                position_ms: 30_000,
+                playing: true,
+                repeat: "off".into(),
+                shuffle: false,
+                scrobble: None,
+            },
+        })
+        .unwrap();
+    drain_async(cx);
+
+    // Apple attempted to load, failed, and Playback fell back seamlessly to YouTube at 30s.
+    assert!(apple_log.take().contains(&PlayerAction::Load(
+        "1440857781".into(),
+        Duration::from_secs(30)
+    )));
+    assert!(yt_log.take().contains(&PlayerAction::Load(
+        "dQw4w9WgXcQ".into(),
+        Duration::from_secs(30)
+    )));
+    h.playback.read_with(cx, |p, _| {
+        assert_eq!(*p.state(), PlaybackState::Playing);
+        assert!(p.active_override().is_none());
+    });
+}
+
+#[gpui::test]
+fn navidrome_beats_apple_and_falls_back_through_apple_to_youtube(cx: &mut TestAppContext) {
+    let navi_song = catalog_track("42", "Blue Monday", "New Order", 447, Some("GBAAP0300011"));
+    let apple_song = catalog_track(
+        "90001",
+        "Blue Monday",
+        "New Order",
+        447,
+        Some("GBAAP0300011"),
+    );
+    let yt_song = catalog_track("ytBlueMon01", "Blue Monday", "New Order", 447, None);
+    let yt_only = catalog_track("ytOnly00001", "Obscure Bootleg", "Unknown", 180, None);
+
+    // Case 1: Navidrome IS signed in -> incoming navidrome:42 plays on Navidrome, never Apple.
+    let (navi_on, navi_log) = FakeProvider::new(
+        SUBSONIC_SLUG,
+        "Subsonic / Navidrome",
+        true,
+        false,
+        Encoding::Flac {
+            depth: 16,
+            rate: 44_100,
+        },
+        vec![navi_song],
+    );
+    let (apple, apple_log) = FakeProvider::new(
+        APPLE_SLUG,
+        "Apple Music",
+        true,
+        true,
+        Encoding::Aac { kbps: 256 },
+        vec![apple_song.clone()],
+    );
+    let (yt, yt_log) = FakeProvider::new(
+        YOUTUBE_SLUG,
+        "YouTube Music",
+        true,
+        false,
+        Encoding::Opus { kbps: 128 },
+        vec![yt_song.clone(), yt_only.clone()],
+    );
+
+    let h = Harness::new(YOUTUBE_SLUG, true, vec![navi_on, apple, yt], cx);
+    h.events
+        .send(ConnectEvent::PeerLoad {
+            peer_id: "phone".into(),
+            load: Load {
+                tracks: vec![wire_track(
+                    "navidrome:42",
+                    "Blue Monday",
+                    "New Order",
+                    447,
+                    Some("ytBlueMon01"),
+                    Some("GBAAP0300011"),
+                )],
+                index: 0,
+                position_ms: 10_000,
+                playing: true,
+                repeat: "off".into(),
+                shuffle: false,
+                scrobble: None,
+            },
+        })
+        .unwrap();
+    drain_async(cx);
+    assert!(
+        navi_log
+            .take()
+            .contains(&PlayerAction::Load("42".into(), Duration::from_secs(10)))
+    );
+    assert!(apple_log.take().is_empty());
+    assert!(yt_log.take().is_empty());
+
+    // Case 2: Navidrome NOT signed in -> navidrome:42 falls back to Apple Music AAC (Priority 2),
+    //         while unmatched navidrome:99 with fallbackYoutubeId falls back to YouTube (Priority 3).
+    let (navi_off, _) = FakeProvider::new(
+        SUBSONIC_SLUG,
+        "Subsonic / Navidrome",
+        false,
+        false,
+        Encoding::Flac {
+            depth: 16,
+            rate: 44_100,
+        },
+        vec![],
+    );
+    let (apple2, apple2_log) = FakeProvider::new(
+        APPLE_SLUG,
+        "Apple Music",
+        true,
+        true,
+        Encoding::Aac { kbps: 256 },
+        vec![apple_song],
+    );
+    let (yt2, yt2_log) = FakeProvider::new(
+        YOUTUBE_SLUG,
+        "YouTube Music",
+        true,
+        false,
+        Encoding::Opus { kbps: 128 },
+        vec![yt_song, yt_only],
+    );
+    let h2 = Harness::new(YOUTUBE_SLUG, true, vec![navi_off, apple2, yt2], cx);
+    h2.events
+        .send(ConnectEvent::PeerLoad {
+            peer_id: "phone".into(),
+            load: Load {
+                tracks: vec![
+                    wire_track(
+                        "navidrome:42",
+                        "Blue Monday",
+                        "New Order",
+                        447,
+                        Some("ytBlueMon01"),
+                        Some("GBAAP0300011"),
+                    ),
+                    wire_track(
+                        "navidrome:99",
+                        "Obscure Bootleg",
+                        "Unknown",
+                        180,
+                        Some("ytOnly00001"),
+                        None,
+                    ),
+                ],
+                index: 0,
+                position_ms: 15_000,
+                playing: true,
+                repeat: "off".into(),
+                shuffle: false,
+                scrobble: None,
+            },
+        })
+        .unwrap();
+    drain_async(cx);
+    assert!(
+        apple2_log
+            .take()
+            .contains(&PlayerAction::Load("90001".into(), Duration::from_secs(15)))
+    );
+    assert!(yt2_log.take_loads().is_empty());
+
+    // Jump to unmatched navidrome:99 -> plays YouTube fallback.
+    h2.events
+        .send(ConnectEvent::PeerControl {
+            peer_id: "phone".into(),
+            control: WireControl {
+                id: Some("navidrome:99".into()),
+                index: Some(1),
+                ..WireControl::action("jump")
+            },
+        })
+        .unwrap();
+    drain_async(cx);
+    assert!(
+        yt2_log
+            .take()
+            .contains(&PlayerAction::Load("ytOnly00001".into(), Duration::ZERO))
+    );
+}
+
+#[gpui::test]
+fn native_apple_tracks_publish_to_connect_and_accept_remote_control(cx: &mut TestAppContext) {
+    let apple_1 = catalog_track(
+        "1440857781",
+        "Track One",
+        "Artist A",
+        200,
+        Some("GBARL9300135"),
+    );
+    let apple_2 = catalog_track(
+        "1440857782",
+        "Track Two",
+        "Artist B",
+        180,
+        Some("USRC17607839"),
+    );
+    let apple_upload = catalog_track("i.personalUpload", "Home Demo", "Me", 120, None);
+    let yt_fallback = catalog_track("dQw4w9WgXcQ", "Track One", "Artist A", 200, None);
+
+    let (apple, apple_log) = FakeProvider::new(
+        APPLE_SLUG,
+        "Apple Music",
+        true,
+        true,
+        Encoding::Aac { kbps: 256 },
+        vec![apple_1.clone(), apple_2.clone(), apple_upload.clone()],
+    );
+    let (yt, yt_log) = FakeProvider::new(
+        YOUTUBE_SLUG,
+        "YouTube Music",
+        true,
+        false,
+        Encoding::Opus { kbps: 128 },
+        vec![yt_fallback],
+    );
+
+    let mut h = Harness::new(APPLE_SLUG, false, vec![apple, yt.clone()], cx);
+    h.drain_commands();
+    h.playback.update(cx, |p, cx| {
+        p.start(vec![apple_1, apple_upload, apple_2], 0, None, cx);
+    });
+    drain_async(cx);
+
+    let cmds = h.drain_commands();
+    let state = cmds
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            ConnectCommand::SendState(s) => Some(s),
+            _ => None,
+        })
+        .expect("apple state published");
+    let current = state.track.as_ref().expect("current apple track");
+    assert_eq!(current.id, "apple:1440857781");
+    assert_eq!(current.isrc.as_deref(), Some("GBARL9300135"));
+
+    // Personal upload (non-numeric library id i.*) is excluded from portable queue; catalog tracks kept.
+    let queue = cmds
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            ConnectCommand::SendQueue(q) => Some(q),
+            _ => None,
+        })
+        .expect("apple queue published");
+    let ids: Vec<&str> = queue.tracks.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["apple:1440857781", "apple:1440857782"]);
+
+    // Aria controls native Apple playback: seek + jump to apple:1440857782.
+    apple_log.take();
+    h.events
+        .send(ConnectEvent::PeerControl {
+            peer_id: "phone".into(),
+            control: WireControl {
+                position_ms: Some(55_000),
+                ..WireControl::action("seek")
+            },
+        })
+        .unwrap();
+    h.events
+        .send(ConnectEvent::PeerControl {
+            peer_id: "phone".into(),
+            control: WireControl {
+                id: Some("apple:1440857782".into()),
+                index: Some(1),
+                ..WireControl::action("jump")
+            },
+        })
+        .unwrap();
+    drain_async(cx);
+    let actions = apple_log.take();
+    assert!(actions.contains(&PlayerAction::Seek(Duration::from_secs(55))));
+    assert!(actions.contains(&PlayerAction::Load("1440857782".into(), Duration::ZERO)));
+
+    // Incoming apple:<digits> load when Apple is NOT signed in falls back to fallbackYoutubeId.
+    let (apple_off, _) = FakeProvider::new(
+        APPLE_SLUG,
+        "Apple Music",
+        false,
+        true,
+        Encoding::Aac { kbps: 256 },
+        vec![],
+    );
+    let h2 = Harness::new(YOUTUBE_SLUG, false, vec![apple_off, yt], cx);
+    h2.events
+        .send(ConnectEvent::PeerLoad {
+            peer_id: "phone".into(),
+            load: Load {
+                tracks: vec![wire_track(
+                    "apple:1440857781",
+                    "Track One",
+                    "Artist A",
+                    200,
+                    Some("dQw4w9WgXcQ"),
+                    Some("GBARL9300135"),
+                )],
+                index: 0,
+                position_ms: 12_000,
+                playing: true,
+                repeat: "off".into(),
+                shuffle: false,
+                scrobble: None,
+            },
+        })
+        .unwrap();
+    drain_async(cx);
+    assert!(yt_log.take().contains(&PlayerAction::Load(
+        "dQw4w9WgXcQ".into(),
+        Duration::from_secs(12)
+    )));
+}
+
+#[gpui::test]
+fn local_sonora_youtube_playback_honors_navidrome_then_apple_then_youtube(cx: &mut TestAppContext) {
+    let yt_1 = catalog_track("ytTrack0001", "Blue Monday", "New Order", 447, None);
+    let yt_2 = catalog_track(
+        "ytTrack0002",
+        "Never Gonna Give You Up",
+        "Rick Astley",
+        213,
+        None,
+    );
+    let yt_3 = catalog_track("ytTrack0003", "YouTube Exclusive Mix", "DJ Demo", 300, None);
+    let navi_1 = catalog_track("navi-bm", "Blue Monday", "New Order", 447, None);
+    let apple_1 = catalog_track("10001", "Blue Monday", "New Order", 447, None);
+    let apple_2 = catalog_track("10002", "Never Gonna Give You Up", "Rick Astley", 213, None);
+
+    let (navi, navi_log) = FakeProvider::new(
+        SUBSONIC_SLUG,
+        "Subsonic / Navidrome",
+        true,
+        false,
+        Encoding::Flac {
+            depth: 16,
+            rate: 44_100,
+        },
+        vec![navi_1],
+    );
+    let (apple, apple_log) = FakeProvider::new(
+        APPLE_SLUG,
+        "Apple Music",
+        true,
+        true,
+        Encoding::Aac { kbps: 256 },
+        vec![apple_1, apple_2],
+    );
+    let (yt, yt_log) = FakeProvider::new(
+        YOUTUBE_SLUG,
+        "YouTube Music",
+        true,
+        false,
+        Encoding::Opus { kbps: 128 },
+        vec![yt_1.clone(), yt_2.clone(), yt_3.clone()],
+    );
+
+    let h = Harness::new(YOUTUBE_SLUG, true, vec![navi, apple, yt], cx);
+
+    // Track 1 exists in BOTH Navidrome and Apple -> Navidrome wins without leaving YouTube session!
+    h.playback
+        .update(cx, |p, cx| p.start(vec![yt_1, yt_2, yt_3], 0, None, cx));
+    drain_async(cx);
+    let actions = navi_log.take();
+    assert!(
+        actions.contains(&PlayerAction::Load("navi-bm".into(), Duration::ZERO)),
+        "expected navi load, got navi={actions:?}, apple={:?}, yt={:?}, state={:?}, session={:?}",
+        apple_log.take(),
+        yt_log.take(),
+        h.playback.read_with(cx, |p, _| p.state().clone()),
+        h.session
+            .read_with(cx, |s, _| (s.provider_slug(), s.state().clone())),
+    );
+    assert!(apple_log.take_loads().is_empty());
+    assert!(yt_log.take_loads().is_empty());
+    assert_eq!(
+        h.session.read_with(cx, |s, _| s.provider_slug()),
+        Some(YOUTUBE_SLUG)
+    );
+
+    // Track 2 exists only on Apple (not Navidrome) -> Apple AAC wins!
+    h.playback.update(cx, |p, cx| p.next(cx));
+    drain_async(cx);
+    assert!(
+        apple_log
+            .take()
+            .contains(&PlayerAction::Load("10002".into(), Duration::ZERO))
+    );
+    assert!(navi_log.take_loads().is_empty());
+    assert!(yt_log.take_loads().is_empty());
+
+    // Track 3 exists only on YouTube -> falls back to YouTube!
+    h.playback.update(cx, |p, cx| p.next(cx));
+    drain_async(cx);
+    assert!(
+        yt_log
+            .take()
+            .contains(&PlayerAction::Load("ytTrack0003".into(), Duration::ZERO))
+    );
+    assert!(apple_log.take_loads().is_empty());
+    assert!(navi_log.take_loads().is_empty());
+}
+
+#[gpui::test]
+fn connect_youtube_queue_matches_directly_on_apple_when_youtube_not_signed_in(
+    cx: &mut TestAppContext,
+) {
+    let apple_song = catalog_track(
+        "1440857781",
+        "Never Gonna Give You Up",
+        "Rick Astley",
+        213,
+        Some("GBARL9300135"),
+    );
+    let (apple, apple_log) = FakeProvider::new(
+        APPLE_SLUG,
+        "Apple Music",
+        true,
+        true,
+        Encoding::Aac { kbps: 256 },
+        vec![apple_song],
+    );
+    let (yt_off, _) = FakeProvider::new(
+        YOUTUBE_SLUG,
+        "YouTube Music",
+        false,
+        false,
+        Encoding::Opus { kbps: 128 },
+        vec![],
+    );
+
+    let h = Harness::new(APPLE_SLUG, true, vec![apple, yt_off], cx);
+    h.events
+        .send(ConnectEvent::PeerLoad {
+            peer_id: "phone".into(),
+            load: Load {
+                tracks: vec![
+                    wire_track(
+                        "dQw4w9WgXcQ",
+                        "Never Gonna Give You Up",
+                        "Rick Astley",
+                        213,
+                        None,
+                        Some("GBARL9300135"),
+                    );
+                    26
+                ],
+                index: 0,
+                position_ms: 20_000,
+                playing: true,
+                repeat: "off".into(),
+                shuffle: false,
+                scrobble: None,
+            },
+        })
+        .unwrap();
+    drain_async(cx);
+    assert!(apple_log.take().contains(&PlayerAction::Load(
+        "1440857781".into(),
+        Duration::from_secs(20)
+    )));
+    assert_eq!(
+        h.session.read_with(cx, |s, _| s.provider_slug()),
+        Some(APPLE_SLUG)
+    );
+
+    // Repeated tracks are distinct queue occurrences even beyond the first batch.
+    for _ in 0..22 {
+        h.playback.update(cx, |p, cx| p.next(cx));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+    drain_async(cx);
+    h._connect.read_with(cx, |c, cx| {
+        let queue = c.queue.read(cx);
+        assert_eq!(queue.past().len(), 22);
+        assert_eq!(queue.current().unwrap().provider_id(), Some("1440857781"));
+        assert_eq!(queue.upcoming().count(), 3);
+    });
+}
+
+#[gpui::test]
+fn signed_in_apple_session_prefers_navidrome_and_continues_to_apple_on_failure(
+    cx: &mut TestAppContext,
+) {
+    let navi_song = catalog_track(
+        "navi-42",
+        "Blue Monday",
+        "New Order",
+        447,
+        Some("GBAAP0300011"),
+    );
+    let apple_song = catalog_track(
+        "90001",
+        "Blue Monday",
+        "New Order",
+        447,
+        Some("GBAAP0300011"),
+    );
+
+    // Case 1: Active session is Apple Music with opt-in ON -> Navidrome plays first.
+    let (navi, navi_log) = FakeProvider::new(
+        SUBSONIC_SLUG,
+        "Subsonic / Navidrome",
+        true,
+        false,
+        Encoding::Flac {
+            depth: 16,
+            rate: 44_100,
+        },
+        vec![navi_song.clone()],
+    );
+    let (apple, apple_log) = FakeProvider::new(
+        APPLE_SLUG,
+        "Apple Music",
+        true,
+        true,
+        Encoding::Aac { kbps: 256 },
+        vec![apple_song.clone()],
+    );
+
+    let h = Harness::new(APPLE_SLUG, true, vec![apple, navi], cx);
+    h.playback
+        .update(cx, |p, cx| p.start(vec![apple_song.clone()], 0, None, cx));
+    drain_async(cx);
+    assert!(
+        navi_log
+            .take()
+            .contains(&PlayerAction::Load("navi-42".into(), Duration::ZERO))
+    );
+    assert!(apple_log.take_loads().is_empty());
+    // Effective provider slug reflects the actual Navidrome override so per-provider scrobble
+    // muting applies to Navidrome rather than Apple Music.
+    h.settings
+        .update(cx, |s, cx| s.set_scrobbles(SUBSONIC_SLUG, false, cx));
+    h.playback.read_with(cx, |p, cx| {
+        let slug = p.effective_provider_slug(cx).expect("effective slug");
+        assert_eq!(slug, SUBSONIC_SLUG);
+        assert!(!h.settings.read(cx).scrobbles(slug));
+    });
+
+    // Case 2: Navidrome override fails at runtime -> continues cleanly to Apple Music AAC!
+    let (navi_fail, navi_fail_log) = FakeProvider::new(
+        SUBSONIC_SLUG,
+        "Subsonic / Navidrome",
+        true,
+        false,
+        Encoding::Flac {
+            depth: 16,
+            rate: 44_100,
+        },
+        vec![navi_song],
+    );
+    navi_fail_log.fail_on("navi-42");
+    let (apple2, apple2_log) = FakeProvider::new(
+        APPLE_SLUG,
+        "Apple Music",
+        true,
+        true,
+        Encoding::Aac { kbps: 256 },
+        vec![apple_song.clone()],
+    );
+    let h2 = Harness::new(APPLE_SLUG, true, vec![apple2, navi_fail], cx);
+    h2.playback
+        .update(cx, |p, cx| p.start(vec![apple_song], 0, None, cx));
+    drain_async(cx);
+    assert!(
+        navi_fail_log
+            .take()
+            .contains(&PlayerAction::Load("navi-42".into(), Duration::ZERO))
+    );
+    assert!(
+        apple2_log
+            .take()
+            .contains(&PlayerAction::Load("90001".into(), Duration::ZERO))
+    );
+    h2.playback.read_with(cx, |p, cx| {
+        assert_eq!(*p.state(), PlaybackState::Playing);
+        assert_eq!(p.effective_provider_slug(cx), Some(APPLE_SLUG));
+    });
+}
+
+#[gpui::test]
+fn navidrome_runtime_failure_on_youtube_continues_to_apple_before_youtube(cx: &mut TestAppContext) {
+    let yt_song = catalog_track(
+        "ytBlueMon01",
+        "Blue Monday",
+        "New Order",
+        447,
+        Some("GBAAP0300011"),
+    );
+    let navi_song = catalog_track(
+        "navi-42",
+        "Blue Monday",
+        "New Order",
+        447,
+        Some("GBAAP0300011"),
+    );
+    let apple_song = catalog_track(
+        "90001",
+        "Blue Monday",
+        "New Order",
+        447,
+        Some("GBAAP0300011"),
+    );
+
+    let (navi, navi_log) = FakeProvider::new(
+        SUBSONIC_SLUG,
+        "Subsonic / Navidrome",
+        true,
+        false,
+        Encoding::Flac {
+            depth: 16,
+            rate: 44_100,
+        },
+        vec![navi_song],
+    );
+    navi_log.fail_on("navi-42");
+    let (apple, apple_log) = FakeProvider::new(
+        APPLE_SLUG,
+        "Apple Music",
+        true,
+        true,
+        Encoding::Aac { kbps: 256 },
+        vec![apple_song],
+    );
+    let (yt, yt_log) = FakeProvider::new(
+        YOUTUBE_SLUG,
+        "YouTube Music",
+        true,
+        false,
+        Encoding::Opus { kbps: 128 },
+        vec![yt_song.clone()],
+    );
+
+    let h = Harness::new(YOUTUBE_SLUG, true, vec![navi, apple, yt], cx);
+    h.settings.update(cx, |s, cx| {
+        s.set_scrobbles(SUBSONIC_SLUG, false, cx);
+        s.set_scrobbles(APPLE_SLUG, true, cx);
+    });
+    h.playback
+        .update(cx, |p, cx| p.start(vec![yt_song], 0, None, cx));
+    drain_async(cx);
+
+    // Navidrome attempted first, failed, then continued to Apple Music AAC (YouTube stayed unused).
+    assert!(
+        navi_log
+            .take()
+            .contains(&PlayerAction::Load("navi-42".into(), Duration::ZERO))
+    );
+    assert!(
+        apple_log
+            .take()
+            .contains(&PlayerAction::Load("90001".into(), Duration::ZERO))
+    );
+    assert!(yt_log.take_loads().is_empty());
+    h.playback.read_with(cx, |p, cx| {
+        assert_eq!(*p.state(), PlaybackState::Playing);
+        assert_eq!(p.effective_provider_slug(cx), Some(APPLE_SLUG));
+        assert!(h.settings.read(cx).scrobbles(APPLE_SLUG));
+    });
+}
+
+#[test]
+fn expired_handoff_drops_slow_provider_result() {
+    let track = catalog_track("slow-lookup", "Fixture", "Artist", 180, None);
+    let api = Arc::new(FakeApi::new(vec![track.clone()]));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            resolve_handoff_tracks_with_timeout(api, vec![track], 0, Duration::from_millis(10)),
+        )
+        .await
+        .expect("the shorter handoff deadline must win");
+        assert!(result.is_none());
     });
 }

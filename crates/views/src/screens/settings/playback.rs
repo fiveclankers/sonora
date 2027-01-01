@@ -46,6 +46,9 @@ impl SettingsView {
         if features.has::<dyn AiMarks>() {
             playing.push(Slot::SkipAiMusic);
         }
+        if session.account("apple").is_some() {
+            playing.push(Slot::PreferAppleOverYoutube);
+        }
         playing.extend([Slot::Sleep, Slot::StayAwake]);
         let mut groups = vec![Group::new("settings-group-playing").rows(playing)];
         // one level is nothing to choose between, so it is stated in a row rather than offered
@@ -124,6 +127,32 @@ impl SettingsView {
                     .update(cx, |settings, cx| settings.set_skip_ai_music(!on, cx));
             })),
         )
+        .into_any_element()
+    }
+
+    pub(super) fn prefer_apple_over_youtube_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.settings.read(cx).prefer_apple_over_youtube();
+        let apple_stored = self
+            .session
+            .read(cx)
+            .account("apple")
+            .is_some_and(|(_, stored)| stored);
+        let detail = match apple_stored {
+            true => t!("settings-prefer-apple-over-youtube-detail"),
+            false => t!("settings-prefer-apple-over-youtube-sign-in"),
+        };
+
+        Row::switch(
+            t!("settings-prefer-apple-over-youtube"),
+            Switch::new("prefer-apple-over-youtube", on).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.settings.update(cx, |settings, cx| {
+                        settings.set_prefer_apple_over_youtube(!on, cx)
+                    });
+                },
+            )),
+        )
+        .detail(detail)
         .into_any_element()
     }
 

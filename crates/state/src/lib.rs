@@ -53,6 +53,7 @@ mod settings;
 mod signal;
 mod soloist;
 mod song;
+mod source_priority;
 mod sponsorblock;
 mod tags;
 mod tally;
@@ -571,9 +572,13 @@ pub fn init(
             session.clone(),
             playback.clone(),
             queue.clone(),
+            settings.clone(),
             io.clone(),
             cx,
         )
+    });
+    bitchord.update(cx, |connect, cx| {
+        connect.set_scrobbling(scrobbling.clone(), cx)
     });
     devices.update(cx, |devices, cx| devices.follow_phone(&bitchord, cx));
     discord::attach(

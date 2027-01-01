@@ -1405,6 +1405,7 @@ mod tests {
             playing: true,
             repeat: "off".into(),
             shuffle: false,
+            scrobble: None,
         };
         let control = Control::action("pause");
         let release = Release { stop: true };

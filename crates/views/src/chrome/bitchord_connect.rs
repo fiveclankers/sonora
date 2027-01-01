@@ -9,7 +9,7 @@ use gpui::{App, Context, Entity, FontWeight, Hsla, Render, SharedString, Window,
 use i18n::t;
 use state::{BitChordConnect, BitChordControl, ConnectedPhone, PairingQr, Sonora};
 use ui::{
-    ActiveTheme as _, Button, Field, Form, Input, Modal, ModalFocus, OtpSlots, Text, Theme,
+    ActiveTheme as _, Button, Field, Form, Input, Modal, ModalFocus, OtpSlots, Switch, Text, Theme,
     single_line, snapped,
 };
 
@@ -90,8 +90,13 @@ pub(crate) struct BitChordConnectPanel {
 
 impl BitChordConnectPanel {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        let connect = Sonora::global(cx).bitchord.clone();
+        let sonora = Sonora::global(cx);
+        let connect = sonora.bitchord.clone();
+        let settings = sonora.settings.clone();
+        let session = sonora.session.clone();
         cx.observe(&connect, |_, _, cx| cx.notify()).detach();
+        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        cx.observe(&session, |_, _, cx| cx.notify()).detach();
         let addr = cx.new(|cx| Input::new("bitchord-connect-manual-hint", cx));
         cx.observe(&addr, |_, _, cx| cx.notify()).detach();
         Self {
@@ -563,8 +568,74 @@ impl Render for BitChordConnectPanel {
                 ),
             );
 
+        let sonora = Sonora::global(cx);
+        let prefer_apple = sonora.settings.read(cx).prefer_apple_over_youtube();
+        let apple_account = sonora.session.read(cx).account("apple");
+        let settings_entity = sonora.settings.clone();
+
+        let playback_section = apple_account.map(|(_, apple_stored)| {
+            let detail = match apple_stored {
+                true => t!("bitchord-connect-prefer-apple-detail"),
+                false => t!("bitchord-connect-prefer-apple-sign-in"),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(theme.text(Text::Small))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child(t!("bitchord-connect-playback-section")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary.opacity(0.5))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(theme.text(Text::Body))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(t!("bitchord-connect-prefer-apple")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.text(Text::Small))
+                                        .text_color(theme.muted_foreground)
+                                        .child(detail),
+                                ),
+                        )
+                        .child(
+                            Switch::new("bitchord-prefer-apple", prefer_apple)
+                                .name(t!("bitchord-connect-prefer-apple"))
+                                .on_click(move |_, _, cx| {
+                                    settings_entity.update(cx, |settings, cx| {
+                                        settings.set_prefer_apple_over_youtube(!prefer_apple, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+
         modal
             .child(phones_section)
+            .when_some(playback_section, |modal, section| modal.child(section))
             .child(qr_section)
             .child(manual_section)
             .action(

@@ -136,6 +136,7 @@ enum Slot {
     Gapless,
     SponsorBlock,
     SkipAiMusic,
+    PreferAppleOverYoutube,
     KeepTracks,
     CacheSize,
     CacheUsage,
@@ -172,6 +173,9 @@ enum Slot {
     /// Sharing favorites with the scrobbling service at this place in the list of services.
     ScrobbleFavorites(usize),
     ScrobbleProvider,
+    /// Per-service opt-out for the active provider so server forwarding to one service does not
+    /// silence other linked scrobblers.
+    ScrobbleProviderService(usize),
     /// The shortcut at this place in `input::shortcuts`.
     Keybind(usize),
     KeybindsReset,
@@ -1236,6 +1240,10 @@ impl SettingsView {
                 t!("settings-skip-ai-music"),
                 t!("settings-skip-ai-music-detail"),
             ),
+            Slot::PreferAppleOverYoutube => (
+                t!("settings-prefer-apple-over-youtube"),
+                t!("settings-prefer-apple-over-youtube-detail"),
+            ),
             Slot::KeepTracks => (
                 t!("settings-keep-tracks"),
                 t!("settings-keep-tracks-detail"),
@@ -1388,6 +1396,9 @@ impl SettingsView {
             Slot::Scrobbles => self.scrobbles_meta(cx),
             Slot::ScrobbleFavorites(index) => self.scrobble_favorites_meta(index, cx)?,
             Slot::ScrobbleProvider => self.scrobble_provider_meta(cx)?,
+            Slot::ScrobbleProviderService(index) => {
+                self.scrobble_provider_service_meta(index, cx)?
+            }
             Slot::Keybind(index) => self.keybind_meta(index, cx)?,
             Slot::KeybindsReset => (t!("keybinds-reset-all"), SharedString::default()),
             Slot::Version => (t!("settings-version"), t!("settings-version-detail")),
@@ -1469,6 +1480,7 @@ impl SettingsView {
             Slot::Gapless => self.gapless_row(cx),
             Slot::SponsorBlock => self.sponsorblock_row(cx),
             Slot::SkipAiMusic => self.skip_ai_music_row(cx),
+            Slot::PreferAppleOverYoutube => self.prefer_apple_over_youtube_row(cx),
             Slot::KeepTracks => self.keep_tracks_row(cx),
             Slot::CacheSize => self.cache_size_row(cx),
             Slot::CacheUsage => self.cache_usage_row(cx),
@@ -1508,6 +1520,7 @@ impl SettingsView {
             Slot::Scrobbles => div().into_any_element(),
             Slot::ScrobbleFavorites(index) => self.scrobble_favorites_row(index, cx),
             Slot::ScrobbleProvider => self.scrobble_provider_row(cx),
+            Slot::ScrobbleProviderService(index) => self.scrobble_provider_service_row(index, cx),
             Slot::Keybind(index) => self.keybind_row(index, cx),
             Slot::KeybindsReset => self.keybinds_reset_row(cx),
             Slot::Version => self.version_row(window, cx),

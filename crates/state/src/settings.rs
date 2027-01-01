@@ -619,6 +619,9 @@ struct Playback {
     sponsorblock: bool,
     /// Whether songs the streaming service marks as made by AI are taken out of the queue.
     skip_ai_music: bool,
+    /// Opt-in preference to prioritize Navidrome > Apple Music AAC > YouTube when resolving
+    /// incoming BitChord Connect queues and YouTube playback on Sonora.
+    prefer_apple_over_youtube: bool,
     /// The stream level asked of a streaming service, by its settings name. A service that does
     /// not serve it plays the nearest one it does.
     stream_quality: String,
@@ -780,6 +783,9 @@ struct Scrobbling {
     /// Providers, by slug, whose plays stay out of the linked scrobbling services. Some of them
     /// scrobble to Last.fm on their own, and with both on every listen is counted twice.
     skip_providers: BTreeSet<String>,
+    /// Per-service overrides (`"<provider>:<service>"`, e.g. `"subsonic:lastfm"`) kept out of one
+    /// linked scrobbling service while leaving other services active for that provider.
+    skip_provider_services: BTreeSet<String>,
     /// The percent of a track that has to play before the play is scrobbled, from 50 to 100.
     /// Settings shows no control for it, so it is edited by hand.
     percent: u8,
@@ -1153,6 +1159,7 @@ impl Default for Playback {
             gapless: true,
             sponsorblock: false,
             skip_ai_music: false,
+            prefer_apple_over_youtube: false,
             stream_quality: Quality::default().id().to_owned(),
         }
     }
@@ -1246,6 +1253,7 @@ impl Default for Scrobbling {
             off: BTreeSet::new(),
             forward_favorites: BTreeSet::new(),
             skip_providers: BTreeSet::new(),
+            skip_provider_services: BTreeSet::new(),
             percent: scrobble::Threshold::default().percent,
             four_minutes: scrobble::Threshold::default().full_play,
         }
@@ -1578,6 +1586,11 @@ impl AppSettings {
     /// A missing or unreadable `state.sqlite` row yields the default runtime state. Without a
     /// `settings.toml`, the `settings.json` an older Sonora kept beside it is moved over once,
     /// and without either a file holding only the header is made, so there is one to edit.
+    #[cfg(test)]
+    pub(crate) fn load_for_test(path: PathBuf, database: Database) -> Self {
+        Self::load_from(path, StateStore::new(database))
+    }
+
     fn load_from(path: PathBuf, store: StateStore) -> Self {
         let mut state = match store.load() {
             Ok(Some(saved)) => saved,
@@ -1726,6 +1739,12 @@ impl AppSettings {
 
     pub fn skip_ai_music(&self) -> bool {
         self.values.playback.skip_ai_music
+    }
+
+    /// Whether Sonora should prefer signed-in Navidrome / Apple Music AAC over YouTube for
+    /// incoming BitChord Connect queues and YouTube playback, falling back when unavailable.
+    pub fn prefer_apple_over_youtube(&self) -> bool {
+        self.values.playback.prefer_apple_over_youtube
     }
 
     pub fn keep_tracks(&self) -> bool {
@@ -2063,6 +2082,17 @@ impl AppSettings {
     /// services. The provider itself hears about them either way.
     pub fn scrobbles(&self, provider: &str) -> bool {
         !self.values.scrobbling.skip_providers.contains(provider)
+    }
+
+    /// Whether plays from `provider` are submitted to the specific linked scrobbling `service`.
+    /// Honors the legacy mute-all `skip_providers` switch as well as per-service opt-outs.
+    pub fn scrobbles_service(&self, provider: &str, service: &str) -> bool {
+        self.scrobbles(provider)
+            && !self
+                .values
+                .scrobbling
+                .skip_provider_services
+                .contains(&format!("{provider}:{service}"))
     }
 
     /// Whether listens go to the scrobbling service with this slug once it is linked.
@@ -2577,6 +2607,11 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
+    pub fn set_prefer_apple_over_youtube(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.values.playback.prefer_apple_over_youtube = enabled;
+        self.schedule_save(cx);
+    }
+
     pub fn set_keep_tracks(&mut self, keep_tracks: bool, cx: &mut Context<Self>) {
         self.values.library.keep_tracks = keep_tracks;
         self.schedule_save(cx);
@@ -2907,6 +2942,23 @@ impl AppSettings {
                 .scrobbling
                 .skip_providers
                 .insert(provider.to_owned()),
+        };
+        self.schedule_save(cx);
+    }
+
+    /// Turns direct submissions from `provider` to one scrobbling `service` on or off while
+    /// keeping other linked scrobbling services independent.
+    pub fn set_scrobbles_service(
+        &mut self,
+        provider: &str,
+        service: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("{provider}:{service}");
+        match enabled {
+            true => self.values.scrobbling.skip_provider_services.remove(&key),
+            false => self.values.scrobbling.skip_provider_services.insert(key),
         };
         self.schedule_save(cx);
     }
@@ -4505,6 +4557,52 @@ mod tests {
         assert_eq!(
             file::read(&saved).unwrap().scrobbling.forward_favorites,
             BTreeSet::from(["listenbrainz".into(), "lastfm".into()])
+        );
+    }
+
+    #[test]
+    fn per_service_provider_scrobble_suppression_preserves_legacy_mute_all_and_other_services() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.toml");
+        fs::write(
+            &path,
+            "[scrobbling]\nskip_provider_services = ['subsonic:lastfm']\n",
+        )
+        .unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let settings = AppSettings::load_from(path, store);
+
+        // Provider mute-all is still enabled, Last.fm is suppressed on Subsonic,
+        // ListenBrainz still scrobbles directly on Subsonic, and YouTube is unaffected.
+        assert!(settings.scrobbles("subsonic"));
+        assert!(!settings.scrobbles_service("subsonic", "lastfm"));
+        assert!(settings.scrobbles_service("subsonic", "listenbrainz"));
+        assert!(settings.scrobbles_service("youtube", "lastfm"));
+
+        // Legacy `skip_providers` mute-all remains backward compatible across all services.
+        let legacy_path = root.path().join("legacy.toml");
+        fs::write(
+            &legacy_path,
+            "[scrobbling]\nskip_providers = ['subsonic']\n",
+        )
+        .unwrap();
+        let store2 = StateStore::new(Database::at(root.path().join("state2.sqlite")));
+        let legacy = AppSettings::load_from(legacy_path, store2);
+        assert!(!legacy.scrobbles("subsonic"));
+        assert!(!legacy.scrobbles_service("subsonic", "lastfm"));
+        assert!(!legacy.scrobbles_service("subsonic", "listenbrainz"));
+        assert!(legacy.scrobbles_service("youtube", "lastfm"));
+
+        // Round-trips cleanly through settings file writer (no unknown-key drop).
+        let values =
+            file::read("[scrobbling]\nskip_provider_services = ['subsonic:lastfm']").unwrap();
+        let serialized = file::write(&values, "").unwrap();
+        assert_eq!(
+            file::read(&serialized)
+                .unwrap()
+                .scrobbling
+                .skip_provider_services,
+            BTreeSet::from(["subsonic:lastfm".into()])
         );
     }
 

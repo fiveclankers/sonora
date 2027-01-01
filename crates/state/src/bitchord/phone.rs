@@ -80,7 +80,7 @@ impl PhonePlayback {
         let fallbacks = HashMap::new();
         let portable: Vec<_> = tracks
             .iter()
-            .filter_map(|song| to_connect_track(song, session, &fallbacks))
+            .filter_map(|song| to_connect_track(song, session, &fallbacks, None))
             .collect();
         let complete = portable.len() == tracks.len();
         for chunk in portable.chunks(QUEUE_AHEAD) {
@@ -102,8 +102,9 @@ impl PhonePlayback {
             .filter_map(|track| Some((track.provider_id()?, track)))
             .collect();
         let fallbacks = HashMap::new();
-        let portable =
-            |row: &QueuedTrack| to_connect_track(songs.get(row.id.as_str())?, session, &fallbacks);
+        let portable = |row: &QueuedTrack| {
+            to_connect_track(songs.get(row.id.as_str())?, session, &fallbacks, None)
+        };
         let first = portable(start.state.track.as_ref()?)?;
         let tracks = std::iter::once(first)
             .chain(
@@ -124,6 +125,7 @@ impl PhonePlayback {
                 playing: start.state.playing,
                 repeat: repeat_to_wire(self.remote.state.repeat.unwrap_or_default()).into(),
                 shuffle: self.remote.state.shuffle.unwrap_or_default().shuffles(),
+                scrobble: None,
             },
         );
         Some(())
@@ -162,6 +164,10 @@ pub(super) fn metadata(song: &ConnectTrack, slug: Option<&str>) -> Track {
     let id = slug
         .and_then(|slug| provider_id_for_slug(&song.id, slug))
         .map(TrackId::Provider);
+    let mut meta = music::Meta::default();
+    if let Some(isrc) = song.isrc.as_deref().and_then(music::Isrc::read) {
+        meta.edit(|m| m.isrc = Some(isrc.to_string()));
+    }
     Track {
         playable: id.is_some(),
         id,
@@ -175,6 +181,7 @@ pub(super) fn metadata(song: &ConnectTrack, slug: Option<&str>) -> Track {
             .filter(|url| url.starts_with("https://"))
             .map(Into::into),
         explicit: song.explicit,
+        meta,
         ..Track::default()
     }
 }

@@ -24,20 +24,27 @@ impl SettingsView {
     /// favorites switch for each service that keeps likes and receives listens, then the switch
     /// for the active provider's plays when a provider is signed in.
     pub(super) fn scrobbling_groups(&self, cx: &App) -> Vec<Group> {
-        let provider = self.session.read(cx).provider_slug().is_some();
-        let favorites = self
-            .scrobbling
-            .read(cx)
-            .rows()
+        let provider_slug = self.session.read(cx).provider_slug();
+        let provider = provider_slug.is_some();
+        let rows = self.scrobbling.read(cx).rows();
+        let favorites = rows
             .iter()
             .enumerate()
             .filter(|(_, row)| row.keeps_favorites() && row.linked() && row.enabled())
             .map(|(index, _)| Slot::ScrobbleFavorites(index));
+        let per_service_allowed =
+            provider_slug.is_some_and(|slug| self.settings.read(cx).scrobbles(slug));
+        let provider_services = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| per_service_allowed && row.linked() && row.enabled())
+            .map(|(index, _)| Slot::ScrobbleProviderService(index));
         vec![
             Group::untitled()
                 .cards(Slot::Scrobbles)
                 .rows(favorites)
-                .rows(provider.then_some(Slot::ScrobbleProvider)),
+                .rows(provider.then_some(Slot::ScrobbleProvider))
+                .rows(provider_services),
         ]
     }
 
@@ -115,6 +122,7 @@ impl SettingsView {
         };
         let on = self.settings.read(cx).scrobbles(slug);
         let label = t!("settings-scrobble-provider", provider = name);
+        let detail = t!("settings-scrobble-provider-detail", provider = name);
 
         Row::switch(
             label,
@@ -123,6 +131,67 @@ impl SettingsView {
                     .update(cx, |settings, cx| settings.set_scrobbles(slug, !on, cx));
             })),
         )
+        .detail(detail)
+        .into_any_element()
+    }
+
+    /// Per-service provider switch label and explanation.
+    pub(super) fn scrobble_provider_service_meta(
+        &self,
+        index: usize,
+        cx: &App,
+    ) -> Option<(SharedString, SharedString)> {
+        let provider = self.session.read(cx).provider_name()?;
+        let service = self.scrobbling.read(cx).rows().get(index)?.id();
+        let service_name = i18n::lookup(&format!("settings-{service}"), None);
+        Some((
+            t!(
+                "settings-scrobble-provider-service",
+                provider = provider,
+                service = service_name.as_ref()
+            ),
+            t!(
+                "settings-scrobble-provider-service-detail",
+                provider = provider,
+                service = service_name.as_ref()
+            ),
+        ))
+    }
+
+    /// Per-service switch that keeps the active provider's plays out of one linked scrobbling
+    /// service without silencing other linked scrobblers.
+    pub(super) fn scrobble_provider_service_row(
+        &self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let session = self.session.read(cx);
+        let Some(slug) = session.provider_slug() else {
+            return div().into_any_element();
+        };
+        let rows = self.scrobbling.read(cx).rows();
+        let (Some(row), Some((label, detail))) = (
+            rows.get(index),
+            self.scrobble_provider_service_meta(index, cx),
+        ) else {
+            return div().into_any_element();
+        };
+        let service = row.id();
+        let on = self.settings.read(cx).scrobbles_service(slug, service);
+
+        Row::switch(
+            label,
+            Switch::new(
+                SharedString::from(format!("scrobble-provider-{service}")),
+                on,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.settings.update(cx, |settings, cx| {
+                    settings.set_scrobbles_service(slug, service, !on, cx)
+                });
+            })),
+        )
+        .detail(detail)
         .into_any_element()
     }
 

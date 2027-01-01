@@ -1,27 +1,47 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bitchord_connect::{
     ConnectEvent, ConnectHandle, ConnectStore, ConnectTrack, Control as WireControl, Load,
     PairedPhone, PairingQr, QUEUE_AHEAD, QUEUE_BEHIND, Queue as WireQueue, Release,
-    State as WireState, is_portable_id, navidrome_track_id, parse_navidrome_id,
+    ScrobbleHandoff, State as WireState, apple_track_id, is_portable_id, is_youtube_id,
+    navidrome_track_id, parse_apple_id, parse_navidrome_id,
 };
 mod phone;
+use crate::playback::ActiveOverride;
 use crate::queue::Reach;
+use crate::source_priority::{
+    APPLE_SLUG, SUBSONIC_SLUG, YOUTUBE_SLUG, match_on_client, provider_playback_ready,
+    remaining_budget, restore_provider_client_until, song_ref_for_connect_track,
+};
 use gpui::{App, Context, Entity, Task};
 use music::connect::QueuedTrack;
 use music::connect::Repeat;
-use music::{MusicApi, Track, TrackId};
+use music::features::IsrcLookup;
+use music::{Isrc, MusicApi, Track, TrackId};
 pub(crate) use phone::PhonePlayback;
 
-use crate::{Io, Outcome, Playback, PlaybackState, Queue, Session, SessionState, Shelf, Toasts};
+use crate::{
+    AppSettings, Io, Outcome, Playback, PlaybackState, Queue, Scrobbling, Session, SessionState,
+    Shelf, Toasts,
+};
 
 /// Interval between outbound playback position updates while playing and a phone is connected.
 const TICK: Duration = Duration::from_millis(500);
-/// Provider slug for Navidrome / Subsonic accounts.
-const SUBSONIC_SLUG: &str = "subsonic";
-/// Provider slug for YouTube Music accounts.
-const YOUTUBE_SLUG: &str = "youtube";
+/// Tight aggregate budget for Connect-level Apple matching (Aria enforces a 12s handoff timeout).
+const CONNECT_APPLE_MATCH_BUDGET: Duration = Duration::from_millis(3000);
+/// Maximum time `resolve_handoff_tracks` may wait on `client.track(id)` so desktop cannot start
+/// playing late after the phone's 12s handoff timeout has elapsed.
+const HANDOFF_TRACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum wall-clock age for a `PendingLoad` waiting on a provider switch before it expires.
+const HANDOFF_SWITCH_BUDGET: Duration = Duration::from_secs(10);
+/// Maximum neighboring rows eagerly matched in the background after an Apple-only handoff starts.
+const APPLE_BG_MATCH_LIMIT: usize = 20;
+/// Per-neighbor timeout during background Apple Music queue enrichment.
+const APPLE_BG_TRACK_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Total aggregate budget for background Apple Music queue enrichment.
+const APPLE_BG_TOTAL_BUDGET: Duration = Duration::from_secs(15);
 
 /// Live state for a currently connected BitChord phone.
 #[derive(Debug, Clone)]
@@ -65,6 +85,39 @@ impl ConnectedPhone {
             base
         }
     }
+
+    /// Estimates the phone's live scrobble handoff snapshot for take-back, extrapolating
+    /// `listened_ms` forward while playing and not buffering (bounded against stale states).
+    pub fn estimated_scrobble_handoff(&self) -> Option<ScrobbleHandoff> {
+        self.estimated_scrobble_handoff_at(Instant::now())
+    }
+
+    fn estimated_scrobble_handoff_at(&self, now: Instant) -> Option<ScrobbleHandoff> {
+        let state = self.state.as_ref()?;
+        let handoff = state.scrobble.as_ref()?;
+        let base = handoff.listened_ms.max(0) as u64;
+        let listened_ms = if state.playing && !state.buffering && !state.ended {
+            let elapsed_ms = self
+                .state_at
+                .map_or(0, |at| now.saturating_duration_since(at).as_millis() as u64);
+            let extrapolated = base.saturating_add(elapsed_ms);
+            if state.duration_ms > 0 {
+                extrapolated.min((state.duration_ms as u64).max(base))
+            } else {
+                extrapolated
+            }
+        } else {
+            base
+        };
+        if listened_ms == 0 && handoff.credited.is_empty() {
+            return None;
+        }
+        Some(ScrobbleHandoff {
+            listened_ms: listened_ms.min(i64::MAX as u64) as i64,
+            started_at_ms: handoff.started_at_ms,
+            credited: handoff.credited.clone(),
+        })
+    }
 }
 
 type PortableQueue = (Vec<ConnectTrack>, i32, Vec<(String, String)>);
@@ -75,6 +128,18 @@ struct PendingLoad {
     peer_id: Option<String>,
     load: Load,
     fallbacks: HashMap<String, String>,
+    matched_origins: HashMap<String, String>,
+    tried_apple_match: bool,
+    started_at: Instant,
+}
+
+/// Placeholder entry retained in Sonora's Apple queue for a non-Apple Connect neighbor row so
+/// queue positions, `Next`/`Previous`, and remote queue state stay intact while bounded background
+/// or lazy on-demand matching resolves it.
+#[derive(Clone)]
+struct AppleQueueSlot {
+    wire: ConnectTrack,
+    unmatched: bool,
 }
 
 struct ActiveLoad {
@@ -95,6 +160,8 @@ pub struct BitChordConnect {
     session: Entity<Session>,
     playback: Entity<Playback>,
     queue: Entity<Queue>,
+    settings: Entity<AppSettings>,
+    scrobbling: Option<Entity<Scrobbling>>,
     io: Io,
     connected_peers: Vec<ConnectedPhone>,
     paired_phones: Vec<PairedPhone>,
@@ -107,15 +174,27 @@ pub struct BitChordConnect {
     panel_open: bool,
     /// `(queue_uid, wire_id)` entries matching the last `Queue` sent to phones.
     last_queue_uids: Vec<(String, String)>,
-    /// `navidrome:<songId> -> fallback_youtube_id` entries from the active incoming `Load`.
+    /// `non_youtube_wire_id -> fallback_youtube_id` entries from incoming `Load`s or active
+    /// overrides (for example `navidrome:<id> -> <yt>` and `apple:<digits> -> <yt>`).
     fallback_youtube_ids: HashMap<String, String>,
-    /// Queue revision and provider slug of the last published `Queue`.
-    last_queue_sig: Option<(u64, Option<&'static str>)>,
+    /// `played_wire_id -> original_wire_id` entries when an incoming track without a YouTube
+    /// fallback was matched onto Apple Music, so remote `jump` and edits still match.
+    matched_origin_ids: HashMap<String, String>,
+    /// Queue revision, provider slug, and active override wire ID of the last published `Queue`.
+    last_queue_sig: Option<(u64, Option<&'static str>, Option<String>)>,
     /// Load waiting for a provider switch to finish settling.
     pending_load: Option<PendingLoad>,
     /// Active async task resolving tracks for an incoming handoff.
     load_task: Option<ActiveLoad>,
     load_generation: u64,
+    handoff_started: Instant,
+    matched_around: Option<String>,
+    /// Non-Apple neighbor rows preserved as placeholders on an Apple-only queue while background
+    /// or lazy matching resolves them onto Apple catalog tracks.
+    apple_slots: HashMap<TrackId, AppleQueueSlot>,
+    /// Bounded background task upgrading preserved Apple queue placeholders closest-first.
+    bg_match_task: Option<ActiveLoad>,
+    bg_match_generation: u64,
     /// Periodic position publisher active while playing with at least one connected phone.
     ticker: Option<Task<()>>,
     _events: Option<Task<()>>,
@@ -134,18 +213,20 @@ impl BitChordConnect {
         session: Entity<Session>,
         playback: Entity<Playback>,
         queue: Entity<Queue>,
+        settings: Entity<AppSettings>,
         io: Io,
         cx: &mut Context<Self>,
     ) -> Self {
         let transport =
             ConnectStore::load().map(|store| ConnectHandle::spawn_on(&io.handle(), store));
-        Self::with_transport(session, playback, queue, io, transport, cx)
+        Self::with_transport(session, playback, queue, settings, io, transport, cx)
     }
 
     fn with_transport(
         session: Entity<Session>,
         playback: Entity<Playback>,
         queue: Entity<Queue>,
+        settings: Entity<AppSettings>,
         io: Io,
         transport: anyhow::Result<(
             ConnectHandle,
@@ -177,12 +258,14 @@ impl BitChordConnect {
         cx.observe(&playback, |this, _, cx| {
             this.sync_ticker(cx);
             if this.any_connected() && this.remote_peer.is_none() {
+                this.publish_queue(false, cx);
                 this.publish_state(cx);
             }
         })
         .detach();
 
         cx.observe(&queue, |this, _, cx| {
+            this.refresh_apple_window(cx);
             if this.any_connected() && this.remote_peer.is_none() {
                 this.publish_queue(false, cx);
                 this.publish_state(cx);
@@ -204,6 +287,8 @@ impl BitChordConnect {
             session,
             playback,
             queue,
+            settings,
+            scrobbling: None,
             io,
             connected_peers: Vec::new(),
             paired_phones: Vec::new(),
@@ -215,13 +300,35 @@ impl BitChordConnect {
             panel_open: false,
             last_queue_uids: Vec::new(),
             fallback_youtube_ids: HashMap::new(),
+            matched_origin_ids: HashMap::new(),
             last_queue_sig: None,
             pending_load: None,
             load_task: None,
             load_generation: 0,
+            handoff_started: Instant::now(),
+            matched_around: None,
+            apple_slots: HashMap::new(),
+            bg_match_task: None,
+            bg_match_generation: 0,
             ticker: None,
             _events: events,
         }
+    }
+
+    /// Connects `Scrobbling` so transfers and take-backs exchange scrobble handoff progress,
+    /// and republishes `State` immediately when Sonora credits a service for the active play.
+    pub(crate) fn set_scrobbling(
+        &mut self,
+        scrobbling: Entity<Scrobbling>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.observe(&scrobbling, |this, _, cx| {
+            if this.any_connected() && this.remote_peer.is_none() {
+                this.publish_state(cx);
+            }
+        })
+        .detach();
+        self.scrobbling = Some(scrobbling);
     }
 
     pub fn connected_peers(&self) -> &[ConnectedPhone] {
@@ -357,6 +464,10 @@ impl BitChordConnect {
         } else {
             self.build_portable_queue(cx).map(|(tracks, index, _)| {
                 let playback = self.playback.read(cx);
+                let scrobble = self
+                    .scrobbling
+                    .as_ref()
+                    .and_then(|s| s.read(cx).export_handoff(cx));
                 Load {
                     tracks,
                     index,
@@ -364,6 +475,7 @@ impl BitChordConnect {
                     playing: is_playing_or_starting(playback),
                     repeat: repeat_to_wire(playback.repeat(cx)).to_owned(),
                     shuffle: self.queue.read(cx).shuffle(),
+                    scrobble,
                 }
             })
         };
@@ -423,6 +535,7 @@ impl BitChordConnect {
             track,
             peer.queue.clone(),
             peer.estimated_position_ms() as i64,
+            peer.estimated_scrobble_handoff(),
             state,
         ))
     }
@@ -593,12 +706,9 @@ impl BitChordConnect {
                     cx.notify();
                 }
             }
-            ConnectEvent::PeerControl {
-                peer_id: _,
-                control,
-            } => {
+            ConnectEvent::PeerControl { peer_id, control } => {
                 if self.remote_peer.is_none() {
-                    self.handle_control(control, cx);
+                    self.handle_control(Some(peer_id), control, cx);
                 }
             }
             ConnectEvent::PeerLoad { peer_id, load } => {
@@ -649,6 +759,7 @@ impl BitChordConnect {
             &uids[index as usize].1,
             &current.id,
             &self.fallback_youtube_ids,
+            &self.matched_origin_ids,
         ) {
             self.publish_queue(true, cx);
             return;
@@ -674,7 +785,12 @@ impl BitChordConnect {
         });
     }
 
-    fn handle_control(&mut self, control: WireControl, cx: &mut Context<Self>) {
+    fn handle_control(
+        &mut self,
+        peer_id: Option<String>,
+        control: WireControl,
+        cx: &mut Context<Self>,
+    ) {
         let mut republish_queue = false;
         match control.action.as_str() {
             "play" => {
@@ -713,12 +829,15 @@ impl BitChordConnect {
                     control.id.as_deref(),
                     control.index,
                     &self.fallback_youtube_ids,
+                    &self.matched_origin_ids,
                 );
                 if let Some(uid) = uid {
                     self.remote_peer = None;
-                    self.playback
-                        .update(cx, |playback, cx| playback.play_queue(&uid, cx));
-                    republish_queue = true;
+                    if !self.try_lazy_apple_jump(&uid, peer_id, cx) {
+                        self.playback
+                            .update(cx, |playback, cx| playback.play_queue(&uid, cx));
+                        republish_queue = true;
+                    }
                 }
             }
             "volume" => {
@@ -780,6 +899,21 @@ impl BitChordConnect {
             self.load_generation = self.load_generation.wrapping_add(1);
             self.load_task = None;
         }
+        if self
+            .bg_match_task
+            .as_ref()
+            .is_some_and(|active| active.peer_id.as_deref() == Some(peer_id))
+        {
+            self.bg_match_generation = self.bg_match_generation.wrapping_add(1);
+            self.bg_match_task = None;
+        }
+    }
+
+    fn clear_apple_bg_matching(&mut self) {
+        self.bg_match_generation = self.bg_match_generation.wrapping_add(1);
+        self.bg_match_task = None;
+        self.apple_slots.clear();
+        self.matched_around = None;
     }
 
     fn report_load_error(&self, peer_id: Option<&str>, message: impl Into<String>) {
@@ -789,8 +923,12 @@ impl BitChordConnect {
     }
 
     fn handle_load(&mut self, load: Load, peer_id: Option<String>, cx: &mut Context<Self>) {
+        self.handoff_started = Instant::now();
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.pending_load = None;
+        self.load_task = None;
         let fallbacks = collect_fallback_ids(&load);
-        self.start_load_with_fallbacks(load, peer_id, fallbacks, cx);
+        self.start_load_with_fallbacks(load, peer_id, fallbacks, HashMap::new(), false, cx);
     }
 
     fn start_load_with_fallbacks(
@@ -798,6 +936,8 @@ impl BitChordConnect {
         load: Load,
         peer_id: Option<String>,
         fallbacks: HashMap<String, String>,
+        matched_origins: HashMap<String, String>,
+        tried_apple_match: bool,
         cx: &mut Context<Self>,
     ) {
         if load.tracks.get(load.index as usize).is_none() {
@@ -811,17 +951,72 @@ impl BitChordConnect {
             return;
         };
 
-        let session = self.session.read(cx);
-        if settled_on(session, target_slug) && session.client().is_some() {
-            self.pending_load = None;
-            self.resolve_and_play_load(target_slug, load, peer_id, fallbacks, cx);
+        let offline = self.settings.read(cx).offline_mode();
+        if offline && self.session.read(cx).client().is_none() {
+            Toasts::show(Outcome::Failed, "toast-offline-mode", cx);
+            self.report_load_error(peer_id.as_deref(), "Sonora is in offline mode");
             return;
         }
 
-        let Some((name, stored)) = session.account(target_slug) else {
-            if target_slug == SUBSONIC_SLUG
-                && self.try_youtube_fallback(&load, raw_idx, peer_id.clone(), &fallbacks, cx)
+        let prefer_apple = self.settings.read(cx).prefer_apple_over_youtube();
+        {
+            let session = self.session.read(cx);
+            // When the user opted into Apple Music AAC over YouTube:
+            // - If YouTube is unavailable, or this is a single-track load while already settled on
+            //   Apple Music, match the selected track directly onto Apple Music (one bounded
+            //   lookup, no blocking neighbor queries; any remaining queue rows stay preserved and
+            //   are upgraded in the background / lazily on jump).
+            // - For multi-track YouTube queues when YouTube IS stored, keep the full original
+            //   queue on YouTube and let Playback's per-track priority override resolve every
+            //   track via Navidrome > Apple Music AAC > YouTube with instant runtime fallback.
+            if target_slug == YOUTUBE_SLUG
+                && prefer_apple
+                && !offline
+                && !tried_apple_match
+                && can_use_provider(session, APPLE_SLUG)
+                && (!can_use_provider(session, YOUTUBE_SLUG)
+                    || (settled_on(session, APPLE_SLUG) && load.tracks.len() == 1))
             {
+                self.try_apple_match_load(load, raw_idx, peer_id, fallbacks, matched_origins, cx);
+                return;
+            }
+        }
+
+        let session = self.session.read(cx);
+        if settled_on(session, target_slug) && session.client().is_some() {
+            self.pending_load = None;
+            self.resolve_and_play_load(
+                target_slug,
+                load,
+                peer_id,
+                fallbacks,
+                matched_origins,
+                tried_apple_match,
+                cx,
+            );
+            return;
+        }
+
+        let stored_target = session.stored_provider(target_slug);
+        let switch_slug = stored_target
+            .as_ref()
+            .map(|provider| provider.slug())
+            .unwrap_or(target_slug);
+        let Some((name, stored)) = stored_target
+            .as_ref()
+            .map(|provider| (provider.name(), true))
+            .or_else(|| session.account(target_slug))
+        else {
+            if self.try_fallback_load(
+                target_slug,
+                &load,
+                raw_idx,
+                peer_id.clone(),
+                &fallbacks,
+                &matched_origins,
+                tried_apple_match,
+                cx,
+            ) {
                 return;
             }
             let label = provider_label(target_slug);
@@ -838,9 +1033,16 @@ impl BitChordConnect {
             return;
         };
         if !stored {
-            if target_slug == SUBSONIC_SLUG
-                && self.try_youtube_fallback(&load, raw_idx, peer_id.clone(), &fallbacks, cx)
-            {
+            if self.try_fallback_load(
+                target_slug,
+                &load,
+                raw_idx,
+                peer_id.clone(),
+                &fallbacks,
+                &matched_origins,
+                tried_apple_match,
+                cx,
+            ) {
                 return;
             }
             Toasts::about(
@@ -870,9 +1072,57 @@ impl BitChordConnect {
             peer_id,
             load,
             fallbacks,
+            matched_origins,
+            tried_apple_match,
+            started_at: self.handoff_started,
         });
         self.session
-            .update(cx, |session, cx| session.switch(target_slug, cx));
+            .update(cx, |session, cx| session.switch(switch_slug, cx));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_fallback_load(
+        &mut self,
+        failed_slug: &'static str,
+        load: &Load,
+        raw_idx: usize,
+        peer_id: Option<String>,
+        fallbacks: &HashMap<String, String>,
+        matched_origins: &HashMap<String, String>,
+        tried_apple_match: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let prefer_apple = self.settings.read(cx).prefer_apple_over_youtube();
+        let session = self.session.read(cx);
+        if failed_slug == SUBSONIC_SLUG
+            && prefer_apple
+            && !tried_apple_match
+            && can_use_provider(session, APPLE_SLUG)
+            && (!can_use_provider(session, YOUTUBE_SLUG)
+                || valid_youtube_fallback(&load.tracks[raw_idx]).is_none()
+                || (settled_on(session, APPLE_SLUG) && load.tracks.len() == 1))
+        {
+            self.try_apple_match_load(
+                load.clone(),
+                raw_idx,
+                peer_id,
+                fallbacks.clone(),
+                matched_origins.clone(),
+                cx,
+            );
+            return true;
+        }
+        if matches!(failed_slug, SUBSONIC_SLUG | APPLE_SLUG) {
+            return self.try_youtube_fallback(
+                load,
+                raw_idx,
+                peer_id,
+                fallbacks,
+                matched_origins,
+                cx,
+            );
+        }
+        false
     }
 
     fn try_youtube_fallback(
@@ -881,6 +1131,7 @@ impl BitChordConnect {
         raw_idx: usize,
         peer_id: Option<String>,
         fallbacks: &HashMap<String, String>,
+        matched_origins: &HashMap<String, String>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(fallback) = build_fallback_load(load, raw_idx) else {
@@ -894,8 +1145,131 @@ impl BitChordConnect {
             load.tracks[raw_idx].id,
             fallback.tracks[raw_idx].id
         );
-        self.start_load_with_fallbacks(fallback, peer_id, fallbacks.clone(), cx);
+        self.start_load_with_fallbacks(
+            fallback,
+            peer_id,
+            fallbacks.clone(),
+            matched_origins.clone(),
+            true,
+            cx,
+        );
         true
+    }
+
+    /// Matches an incoming YouTube or Navidrome fallback queue onto the signed-in Apple Music
+    /// provider (checking protected playback readiness first), then falls back to the original
+    /// track if Apple Music is unavailable or no conservative match is found.
+    fn try_apple_match_load(
+        &mut self,
+        load: Load,
+        raw_idx: usize,
+        peer_id: Option<String>,
+        fallbacks: HashMap<String, String>,
+        matched_origins: HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (active_client, active_isrc, apple_provider) = {
+            let session = self.session.read(cx);
+            let active = (settled_on(session, APPLE_SLUG))
+                .then(|| {
+                    Some((
+                        session.client()?,
+                        session
+                            .features_of(Shelf::Streaming)
+                            .get::<dyn IsrcLookup>(),
+                    ))
+                })
+                .flatten();
+            let provider = session.stored_provider(APPLE_SLUG);
+            match active {
+                Some((client, isrc)) => (Some(client), isrc, provider),
+                None => (None, None, provider),
+            }
+        };
+
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let generation = self.load_generation;
+        let task_peer = peer_id.clone();
+        let load_for_task = load.clone();
+        let fallbacks_for_task = fallbacks.clone();
+        let origins_for_task = matched_origins.clone();
+
+        let handle = self.io.spawn(async move {
+            let deadline = Instant::now() + CONNECT_APPLE_MATCH_BUDGET;
+            let (client, isrc) = match (active_client, apple_provider) {
+                (Some(client), Some(provider)) => {
+                    let remaining = remaining_budget(deadline)?;
+                    if !tokio::time::timeout(remaining, provider_playback_ready(&provider))
+                        .await
+                        .unwrap_or(false)
+                    {
+                        return None;
+                    }
+                    (client, active_isrc)
+                }
+                (Some(client), None) => (client, active_isrc),
+                (None, Some(provider)) => restore_provider_client_until(provider, deadline).await?,
+                (None, None) => return None,
+            };
+            match_load_on_apple(
+                load_for_task,
+                raw_idx,
+                client,
+                isrc,
+                fallbacks_for_task,
+                origins_for_task,
+                deadline,
+            )
+            .await
+        });
+        let abort = handle.abort_handle();
+        let task = cx.spawn(async move |this, cx| {
+            let matched = handle.await.ok().flatten();
+            this.update(cx, |this, cx| {
+                if this.load_generation != generation {
+                    return;
+                }
+                this.load_task = None;
+                if this.handoff_started.elapsed() >= HANDOFF_SWITCH_BUDGET {
+                    this.report_load_error(peer_id.as_deref(), "Handoff timed out");
+                    return;
+                }
+                if let Some((apple_load, next_fallbacks, next_origins)) = matched {
+                    log::info!(
+                        "bitchord: matched {} onto Apple Music {}",
+                        load.tracks[raw_idx].id,
+                        apple_load.tracks[raw_idx].id
+                    );
+                    this.start_load_with_fallbacks(
+                        apple_load,
+                        peer_id,
+                        next_fallbacks,
+                        next_origins,
+                        true,
+                        cx,
+                    );
+                } else {
+                    log::info!(
+                        "bitchord: no Apple Music match for {}, falling back to original track",
+                        load.tracks[raw_idx].id
+                    );
+                    this.start_load_with_fallbacks(
+                        load,
+                        peer_id,
+                        fallbacks,
+                        matched_origins,
+                        true,
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        });
+        self.load_task = Some(ActiveLoad {
+            peer_id: task_peer,
+            _task: task,
+            abort,
+        });
     }
 
     fn settle_pending_load(&mut self, cx: &mut Context<Self>) {
@@ -906,12 +1280,26 @@ impl BitChordConnect {
         let Some(pending) = self.pending_load.take() else {
             return;
         };
+        if pending.started_at.elapsed() >= HANDOFF_SWITCH_BUDGET {
+            log::warn!(
+                "bitchord: dropping expired pending load for {} after {:?}",
+                pending.target_slug,
+                pending.started_at.elapsed()
+            );
+            self.report_load_error(
+                pending.peer_id.as_deref(),
+                format!("Timed out switching Sonora to {}", pending.target_name),
+            );
+            return;
+        }
         if settled_on(session, pending.target_slug) && session.client().is_some() {
             self.resolve_and_play_load(
                 pending.target_slug,
                 pending.load,
                 pending.peer_id,
                 pending.fallbacks,
+                pending.matched_origins,
+                pending.tried_apple_match,
                 cx,
             );
         } else {
@@ -920,15 +1308,16 @@ impl BitChordConnect {
                 .index
                 .clamp(0, pending.load.tracks.len().saturating_sub(1) as i32)
                 as usize;
-            if pending.target_slug == SUBSONIC_SLUG
-                && self.try_youtube_fallback(
-                    &pending.load,
-                    raw_idx,
-                    pending.peer_id.clone(),
-                    &pending.fallbacks,
-                    cx,
-                )
-            {
+            if self.try_fallback_load(
+                pending.target_slug,
+                &pending.load,
+                raw_idx,
+                pending.peer_id.clone(),
+                &pending.fallbacks,
+                &pending.matched_origins,
+                pending.tried_apple_match,
+                cx,
+            ) {
                 return;
             }
             Toasts::about(
@@ -944,21 +1333,31 @@ impl BitChordConnect {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_and_play_load(
         &mut self,
         target_slug: &'static str,
         load: Load,
         peer_id: Option<String>,
         fallbacks: HashMap<String, String>,
+        matched_origins: HashMap<String, String>,
+        tried_apple_match: bool,
         cx: &mut Context<Self>,
     ) {
         let raw_idx = load
             .index
             .clamp(0, load.tracks.len().saturating_sub(1) as i32) as usize;
         let Some(client) = self.session.read(cx).client() else {
-            if target_slug == SUBSONIC_SLUG
-                && self.try_youtube_fallback(&load, raw_idx, peer_id.clone(), &fallbacks, cx)
-            {
+            if self.try_fallback_load(
+                target_slug,
+                &load,
+                raw_idx,
+                peer_id.clone(),
+                &fallbacks,
+                &matched_origins,
+                tried_apple_match,
+                cx,
+            ) {
                 return;
             }
             let label = provider_label(target_slug);
@@ -970,15 +1369,16 @@ impl BitChordConnect {
             return;
         };
 
-        let Some((tracks, start_index)) = portable_window(&load.tracks, raw_idx, target_slug)
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let generation = self.load_generation;
+        let Some((tracks, start_index, pending_slots)) =
+            portable_window_for_load(&load.tracks, raw_idx, target_slug, generation)
         else {
             Toasts::show(Outcome::Warning, "toast-bitchord-unsupported-track", cx);
             self.report_load_error(peer_id.as_deref(), "That track cannot be played on Sonora");
             return;
         };
 
-        self.load_generation = self.load_generation.wrapping_add(1);
-        let generation = self.load_generation;
         let position = Duration::from_millis(load.position_ms.max(0) as u64);
         let playing = load.playing;
         let repeat = repeat_from_wire(&load.repeat);
@@ -1015,16 +1415,21 @@ impl BitChordConnect {
                     return;
                 }
                 this.load_task = None;
+                if this.handoff_started.elapsed() >= HANDOFF_SWITCH_BUDGET {
+                    this.report_load_error(peer_id.as_deref(), "Handoff timed out");
+                    return;
+                }
                 let Some((tracks, resolved_start)) = result else {
-                    if target_slug == SUBSONIC_SLUG
-                        && this.try_youtube_fallback(
-                            &load,
-                            raw_idx,
-                            peer_id.clone(),
-                            &fallbacks,
-                            cx,
-                        )
-                    {
+                    if this.try_fallback_load(
+                        target_slug,
+                        &load,
+                        raw_idx,
+                        peer_id.clone(),
+                        &fallbacks,
+                        &matched_origins,
+                        tried_apple_match,
+                        cx,
+                    ) {
                         return;
                     }
                     Toasts::show(Outcome::Failed, "toast-bitchord-load-failed", cx);
@@ -1036,6 +1441,7 @@ impl BitChordConnect {
                 };
                 let mut position = position;
                 let mut playing = playing;
+                let mut handoff = load.scrobble.clone();
                 if let Some(remote) = &this.remote_peer {
                     if Some(remote) != peer_id.as_ref() {
                         return;
@@ -1043,20 +1449,48 @@ impl BitChordConnect {
                     let Some(latest) = this.resume_load(remote) else {
                         return;
                     };
-                    if latest.tracks[latest.index as usize].id != load.tracks[raw_idx].id
-                        && valid_youtube_fallback(&latest.tracks[latest.index as usize])
-                            != Some(load.tracks[raw_idx].id.as_str())
+                    let latest_track = &latest.tracks[latest.index as usize];
+                    let target_id = load.tracks[raw_idx].id.as_str();
+                    if !wire_id_matches(&latest_track.id, target_id, &fallbacks, &matched_origins)
+                        && valid_youtube_fallback(latest_track) != Some(target_id)
                     {
                         return;
                     }
                     position = Duration::from_millis(latest.position_ms.max(0) as u64);
                     playing = latest.playing;
+                    if latest.scrobble.is_some() {
+                        handoff = latest.scrobble;
+                    }
                     if let Some(handle) = &this.handle {
                         handle.send_release(remote, Release { stop: true });
                     }
                 }
                 this.remote_peer = None;
                 this.fallback_youtube_ids = fallbacks;
+                this.matched_origin_ids = matched_origins;
+                this.clear_apple_bg_matching();
+                for (_, placeholder, wire) in &pending_slots {
+                    this.apple_slots.insert(
+                        placeholder.clone(),
+                        AppleQueueSlot {
+                            wire: wire.clone(),
+                            unmatched: false,
+                        },
+                    );
+                }
+                if let Some(scrobbling) = &this.scrobbling {
+                    match (
+                        handoff,
+                        tracks.get(resolved_start).and_then(|t| t.id.clone()),
+                    ) {
+                        (Some(handoff), Some(track_id)) => {
+                            scrobbling.update(cx, |s, _| s.stage_handoff(track_id, handoff));
+                        }
+                        _ => {
+                            scrobbling.update(cx, |s, _| s.clear_pending_handoff());
+                        }
+                    }
+                }
                 let window = shuffle.then(|| remote_rows(tracks.clone(), resolved_start));
                 this.playback.update(cx, |playback, cx| {
                     playback.locally(cx, |playback, cx| {
@@ -1072,6 +1506,9 @@ impl BitChordConnect {
                     this.queue.update(cx, |q, cx| {
                         q.replace_remote(past, current, next, Reach::Handed, cx)
                     });
+                }
+                if target_slug == APPLE_SLUG && !pending_slots.is_empty() {
+                    this.refresh_apple_window(cx);
                 }
                 this.sync_ticker(cx);
                 this.publish_queue(true, cx);
@@ -1130,12 +1567,30 @@ impl BitChordConnect {
         }
         let playback = self.playback.read(cx);
         let session = self.session.read(cx);
-        let track = playback
-            .track()
-            .and_then(|track| to_connect_track(track, session, &self.fallback_youtube_ids));
-        let duration_ms = playback
-            .track()
-            .map_or(0, |track| track.duration.as_millis() as i64);
+        let active_override = playback.active_override();
+        let track = playback.track().and_then(|track| {
+            to_connect_track(track, session, &self.fallback_youtube_ids, active_override)
+        });
+        if let Some(wire) = &track
+            && let Some(yt_id) = wire.fallback_youtube_id.as_deref()
+        {
+            self.fallback_youtube_ids
+                .entry(wire.id.clone())
+                .or_insert_with(|| yt_id.to_owned());
+        }
+        let duration_ms = track
+            .as_ref()
+            .and_then(|wire| wire.duration_ms)
+            .or_else(|| {
+                playback
+                    .track()
+                    .map(|track| track.duration.as_millis() as i64)
+            })
+            .unwrap_or(0);
+        let scrobble = self
+            .scrobbling
+            .as_ref()
+            .and_then(|s| s.read(cx).export_handoff(cx));
         let state = WireState {
             active: track.is_some(),
             playing: is_playing_or_starting(playback),
@@ -1148,6 +1603,7 @@ impl BitChordConnect {
             repeat: repeat_to_wire(playback.repeat(cx)).to_owned(),
             shuffle: self.queue.read(cx).shuffle(),
             rate: 1.0,
+            scrobble,
         };
         handle.send_state(state);
     }
@@ -1159,11 +1615,17 @@ impl BitChordConnect {
         if !self.any_connected() || self.remote_peer.is_some() {
             return;
         }
+        let override_sig = self
+            .playback
+            .read(cx)
+            .active_override()
+            .and_then(override_wire_id);
         let sig = (
             self.queue.read(cx).revision(),
             self.session.read(cx).provider_slug(),
+            override_sig,
         );
-        if !force && self.last_queue_sig == Some(sig) {
+        if !force && self.last_queue_sig.as_ref() == Some(&sig) {
             return;
         }
         self.last_queue_sig = Some(sig);
@@ -1177,6 +1639,13 @@ impl BitChordConnect {
             });
             return;
         };
+        for track in &tracks {
+            if let Some(yt_id) = track.fallback_youtube_id.as_deref() {
+                self.fallback_youtube_ids
+                    .entry(track.id.clone())
+                    .or_insert_with(|| yt_id.to_owned());
+            }
+        }
         self.last_queue_uids = uids;
         handle.send_queue(WireQueue {
             tracks,
@@ -1190,8 +1659,14 @@ impl BitChordConnect {
     fn build_portable_queue(&self, cx: &App) -> Option<PortableQueue> {
         let queue = self.queue.read(cx);
         let session = self.session.read(cx);
+        let active_override = self.playback.read(cx).active_override();
         let current_track = queue.current()?;
-        let current_wire = to_connect_track(current_track, session, &self.fallback_youtube_ids)?;
+        let current_wire = to_connect_track(
+            current_track,
+            session,
+            &self.fallback_youtube_ids,
+            active_override,
+        )?;
         let current_uid = queue.current_uid().map(str::to_owned).unwrap_or_default();
 
         let past_len = queue.past().len();
@@ -1200,7 +1675,7 @@ impl BitChordConnect {
         let mut uids = Vec::new();
 
         for (uid, track) in queue.past_uids().zip(queue.past()).skip(skip_past) {
-            if let Some(wire) = to_connect_track(track, session, &self.fallback_youtube_ids) {
+            if let Some(wire) = self.wire_for_queue_track(track, session, None) {
                 uids.push((uid.to_owned(), wire.id.clone()));
                 tracks.push(wire);
             }
@@ -1215,7 +1690,7 @@ impl BitChordConnect {
             .zip(queue.upcoming())
             .take(QUEUE_AHEAD)
         {
-            if let Some(wire) = to_connect_track(track, session, &self.fallback_youtube_ids) {
+            if let Some(wire) = self.wire_for_queue_track(track, session, None) {
                 uids.push((uid.to_owned(), wire.id.clone()));
                 tracks.push(wire);
             }
@@ -1223,6 +1698,394 @@ impl BitChordConnect {
 
         Some((tracks, current_index, uids))
     }
+
+    fn wire_for_queue_track(
+        &self,
+        track: &Track,
+        session: &Session,
+        active_override: Option<&ActiveOverride>,
+    ) -> Option<ConnectTrack> {
+        if let Some(id) = track.id.as_ref()
+            && let Some(slot) = self.apple_slots.get(id)
+        {
+            return Some(slot.wire.clone());
+        }
+        to_connect_track(track, session, &self.fallback_youtube_ids, active_override)
+    }
+
+    /// Follow the playhead, including shuffle and local skips. Refreshing a resolved
+    /// row also notifies queue observers, so only start a batch on a new occurrence.
+    fn refresh_apple_window(&mut self, cx: &mut Context<Self>) {
+        if self.apple_slots.is_empty() || self.remote_peer.is_some() {
+            return;
+        }
+        let queue = self.queue.read(cx);
+        let current = queue.current_uid().map(str::to_owned);
+        if current == self.matched_around {
+            return;
+        }
+        self.matched_around = current;
+        let index = queue.past().len();
+        let pending = queue
+            .past()
+            .chain(queue.current())
+            .chain(queue.upcoming())
+            .enumerate()
+            .filter_map(|(i, track)| {
+                if i == index || i.abs_diff(index) > APPLE_BG_MATCH_LIMIT {
+                    return None;
+                }
+                let id = track.id.as_ref()?;
+                let slot = self.apple_slots.get(id)?;
+                (!slot.unmatched).then(|| (i, id.clone(), slot.wire.clone()))
+            })
+            .collect();
+        self.spawn_apple_neighbor_matching(pending, index, None, cx);
+    }
+
+    /// Up-to-[`APPLE_BG_MATCH_LIMIT`] neighboring placeholders from an Apple-only handoff are
+    /// matched closest-first (`+1, -1, +2, -2, ...`) in the background after the selected track
+    /// starts playing, refreshing matched rows in place so `Next`/`Previous`/positions stay intact.
+    fn spawn_apple_neighbor_matching(
+        &mut self,
+        mut pending_slots: Vec<(usize, TrackId, ConnectTrack)>,
+        raw_idx: usize,
+        peer_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.read(cx).offline_mode() {
+            return;
+        }
+        let (client, isrc) = {
+            let session = self.session.read(cx);
+            if !settled_on(session, APPLE_SLUG) {
+                return;
+            }
+            let Some(client) = session.client() else {
+                return;
+            };
+            let isrc = session
+                .features_of(Shelf::Streaming)
+                .get::<dyn IsrcLookup>();
+            (client, isrc)
+        };
+
+        // Order closest-first, favoring upcoming (`raw_idx + 1`) ahead of past (`raw_idx - 1`).
+        pending_slots.sort_by_key(|(idx, _, _)| (idx.abs_diff(raw_idx), *idx < raw_idx));
+        pending_slots.truncate(APPLE_BG_MATCH_LIMIT);
+        if pending_slots.is_empty() {
+            return;
+        }
+
+        self.bg_match_generation = self.bg_match_generation.wrapping_add(1);
+        let generation = self.bg_match_generation;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(TrackId, Option<Track>)>();
+        let handle = self.io.spawn(async move {
+            let deadline = Instant::now() + APPLE_BG_TOTAL_BUDGET;
+            for (_, placeholder, wire) in pending_slots {
+                let Some(remaining) = remaining_budget(deadline) else {
+                    break;
+                };
+                let matched = match song_ref_for_connect_track(&wire) {
+                    Some(song) => tokio::time::timeout(
+                        remaining.min(APPLE_BG_TRACK_TIMEOUT),
+                        match_on_client(&song, APPLE_SLUG, &client, isrc.as_ref()),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|hit| hit.track),
+                    None => None,
+                };
+                if tx.send((placeholder, matched)).is_err() {
+                    break;
+                }
+            }
+        });
+        let abort = handle.abort_handle();
+        let task = cx.spawn(async move |this, cx| {
+            while let Some((placeholder, matched)) = rx.recv().await {
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.bg_match_generation != generation {
+                            return false;
+                        }
+                        this.apply_apple_slot_result(&placeholder, matched, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, _| {
+                if this.bg_match_generation == generation {
+                    this.bg_match_task = None;
+                }
+            });
+        });
+        self.bg_match_task = Some(ActiveLoad {
+            peer_id,
+            _task: task,
+            abort,
+        });
+    }
+
+    fn apply_apple_slot_result(
+        &mut self,
+        placeholder: &TrackId,
+        matched: Option<Track>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(slot) = self.apple_slots.get(placeholder).cloned() else {
+            return false;
+        };
+        let Some(track) = matched else {
+            log::info!(
+                "bitchord: no Apple Music match for queued track '{}' ({})",
+                slot.wire.title,
+                slot.wire.id
+            );
+            if let Some(entry) = self.apple_slots.get_mut(placeholder) {
+                entry.unmatched = true;
+            }
+            return false;
+        };
+        let Some(apple_wire_id) = track.provider_id().and_then(apple_track_id) else {
+            if let Some(entry) = self.apple_slots.get_mut(placeholder) {
+                entry.unmatched = true;
+            }
+            return false;
+        };
+        self.apple_slots.remove(placeholder);
+        let original_id = slot.wire.id.clone();
+        if is_youtube_id(&original_id) {
+            self.fallback_youtube_ids
+                .insert(apple_wire_id.clone(), original_id.clone());
+        } else if let Some(yt) = valid_youtube_fallback(&slot.wire) {
+            self.fallback_youtube_ids
+                .insert(apple_wire_id.clone(), yt.to_owned());
+        }
+        if original_id != apple_wire_id {
+            self.matched_origin_ids.insert(apple_wire_id, original_id);
+        }
+        self.queue.update(cx, |queue, cx| {
+            queue.refresh(|id| (id == placeholder).then_some(&track), cx);
+        });
+        self.publish_queue(true, cx);
+        true
+    }
+
+    /// Handles `jump` targeting an Apple-only placeholder row: reports unmatchable songs safely
+    /// without breaking playback, and lazily matches still-pending rows on demand.
+    fn try_lazy_apple_jump(
+        &mut self,
+        uid: &str,
+        peer_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let placeholder = {
+            let queue = self.queue.read(cx);
+            queue
+                .past_uids()
+                .zip(queue.past())
+                .chain(queue.upcoming_uids().zip(queue.upcoming()))
+                .find(|(row, _)| *row == uid)
+                .and_then(|(_, track)| track.id.clone())
+        };
+        let Some(placeholder) = placeholder else {
+            return false;
+        };
+        let Some(slot) = self.apple_slots.get(&placeholder).cloned() else {
+            return false;
+        };
+        if slot.unmatched {
+            Toasts::about(
+                Outcome::Failed,
+                "toast-track-unavailable",
+                slot.wire.title.clone(),
+                cx,
+            );
+            self.report_load_error(
+                peer_id.as_deref(),
+                format!("'{}' is not available on Apple Music", slot.wire.title),
+            );
+            return true;
+        }
+        if self.settings.read(cx).offline_mode() {
+            Toasts::show(Outcome::Failed, "toast-offline-mode", cx);
+            self.report_load_error(peer_id.as_deref(), "Sonora is in offline mode");
+            return true;
+        }
+        let (client, isrc) = {
+            let session = self.session.read(cx);
+            let Some(client) = session.client().filter(|_| settled_on(session, APPLE_SLUG)) else {
+                self.report_load_error(peer_id.as_deref(), "Apple Music is unavailable on Sonora");
+                return true;
+            };
+            let isrc = session
+                .features_of(Shelf::Streaming)
+                .get::<dyn IsrcLookup>();
+            (client, isrc)
+        };
+        let Some(song) = song_ref_for_connect_track(&slot.wire) else {
+            if let Some(entry) = self.apple_slots.get_mut(&placeholder) {
+                entry.unmatched = true;
+            }
+            self.report_load_error(
+                peer_id.as_deref(),
+                "That track is not available on Apple Music",
+            );
+            return true;
+        };
+
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let generation = self.load_generation;
+        let uid = uid.to_owned();
+        let task_peer = peer_id.clone();
+        let handle = self.io.spawn(async move {
+            tokio::time::timeout(
+                CONNECT_APPLE_MATCH_BUDGET,
+                match_on_client(&song, APPLE_SLUG, &client, isrc.as_ref()),
+            )
+            .await
+            .ok()
+            .flatten()
+            .map(|hit| hit.track)
+        });
+        let abort = handle.abort_handle();
+        let task = cx.spawn(async move |this, cx| {
+            let matched = handle.await.ok().flatten();
+            this.update(cx, |this, cx| {
+                if this.load_generation != generation {
+                    return;
+                }
+                this.load_task = None;
+                // Background matching may have resolved this same occurrence first.
+                if this.apply_apple_slot_result(&placeholder, matched, cx)
+                    || (!this.apple_slots.contains_key(&placeholder)
+                        && this.queue.read(cx).position(&uid).is_some())
+                {
+                    this.playback
+                        .update(cx, |playback, cx| playback.play_queue(&uid, cx));
+                    this.publish_queue(true, cx);
+                    this.publish_state(cx);
+                } else {
+                    Toasts::about(
+                        Outcome::Failed,
+                        "toast-track-unavailable",
+                        slot.wire.title.clone(),
+                        cx,
+                    );
+                    this.report_load_error(
+                        peer_id.as_deref(),
+                        format!("'{}' is not available on Apple Music", slot.wire.title),
+                    );
+                }
+            })
+            .ok();
+        });
+        self.load_task = Some(ActiveLoad {
+            peer_id: task_peer,
+            _task: task,
+            abort,
+        });
+        true
+    }
+}
+
+/// Matches only the selected track of an incoming queue onto Apple Music within `deadline` so
+/// current playback starts promptly without blocking behind neighbor searches. Returns `None` if
+/// the selected track has no conservative match or the budget expires.
+async fn match_load_on_apple(
+    load: Load,
+    raw_idx: usize,
+    client: Arc<dyn MusicApi>,
+    isrc: Option<Arc<dyn IsrcLookup>>,
+    mut fallbacks: HashMap<String, String>,
+    mut origins: HashMap<String, String>,
+    deadline: Instant,
+) -> Option<(Load, HashMap<String, String>, HashMap<String, String>)> {
+    let target = load.tracks.get(raw_idx)?;
+    let target_song = song_ref_for_connect_track(target)?;
+    let remaining = remaining_budget(deadline)?;
+    let target_hit = tokio::time::timeout(
+        remaining,
+        match_on_client(&target_song, APPLE_SLUG, &client, isrc.as_ref()),
+    )
+    .await
+    .ok()
+    .flatten()?;
+    let mut tracks = load.tracks;
+    apply_apple_match(
+        &mut tracks[raw_idx],
+        &target_hit.track,
+        &mut fallbacks,
+        &mut origins,
+    )?;
+
+    Some((
+        Load {
+            tracks,
+            index: raw_idx as i32,
+            position_ms: load.position_ms,
+            playing: load.playing,
+            repeat: load.repeat,
+            shuffle: load.shuffle,
+            scrobble: load.scrobble,
+        },
+        fallbacks,
+        origins,
+    ))
+}
+
+fn apply_apple_match(
+    slot: &mut ConnectTrack,
+    matched: &Track,
+    fallbacks: &mut HashMap<String, String>,
+    origins: &mut HashMap<String, String>,
+) -> Option<()> {
+    let apple_id = apple_track_id(matched.provider_id()?)?;
+    let original_id = slot.id.clone();
+    let yt_fallback = if is_youtube_id(&original_id) {
+        Some(original_id.clone())
+    } else {
+        valid_youtube_fallback(slot).map(str::to_owned)
+    };
+    if let Some(yt) = &yt_fallback {
+        fallbacks.insert(apple_id.clone(), yt.clone());
+    }
+    if original_id != apple_id {
+        origins.insert(apple_id.clone(), original_id);
+    }
+    slot.id = apple_id;
+    slot.fallback_youtube_id = yt_fallback;
+    if let Some(isrc) = matched
+        .meta
+        .isrc
+        .as_deref()
+        .and_then(Isrc::read)
+        .map(String::from)
+    {
+        slot.isrc = Some(isrc);
+    }
+    if !matched.name.is_empty() {
+        slot.title = matched.name.clone();
+    }
+    if !matched.artists.is_empty() {
+        slot.artist = matched.artists.to_string();
+    }
+    if !matched.album.is_empty() {
+        slot.album = Some(matched.album.to_string());
+    }
+    if !matched.duration.is_zero() {
+        slot.duration_ms = Some(matched.duration.as_millis() as i64);
+    }
+    if let Some(cover) = matched.cover.as_deref() {
+        slot.thumbnail = Some(cover.to_owned());
+    }
+    slot.explicit = matched.explicit;
+    Some(())
 }
 
 /// Whether the session is settled on `slug` (signed in or cached offline).
@@ -1237,37 +2100,42 @@ fn settled_on(session: &Session, slug: &str) -> bool {
 /// Whether `slug` is already active or has stored credentials that can be switched to.
 fn can_use_provider(session: &Session, slug: &str) -> bool {
     (settled_on(session, slug) && session.client().is_some())
-        || session.account(slug).is_some_and(|(_, stored)| stored)
+        || session.stored_provider(slug).is_some()
 }
 
 fn valid_youtube_fallback(track: &ConnectTrack) -> Option<&str> {
     track
         .fallback_youtube_id
         .as_deref()
-        .filter(|id| parse_navidrome_id(id).is_none() && is_portable_id(id))
+        .filter(|id| is_youtube_id(id))
 }
 
 fn collect_fallback_ids(load: &Load) -> HashMap<String, String> {
     load.tracks
         .iter()
-        .filter(|track| parse_navidrome_id(&track.id).is_some())
+        .filter(|track| {
+            parse_navidrome_id(&track.id).is_some() || parse_apple_id(&track.id).is_some()
+        })
         .filter_map(|track| {
             valid_youtube_fallback(track).map(|yt_id| (track.id.clone(), yt_id.to_owned()))
         })
         .collect()
 }
 
-/// Rewrites a `navidrome:` load onto YouTube when the target track carries a valid fallback id.
+/// Rewrites a `navidrome:` or `apple:` load onto YouTube when the target track carries a valid
+/// fallback id, preserving `isrc` and other track metadata.
 fn build_fallback_load(load: &Load, raw_idx: usize) -> Option<Load> {
     let target = load.tracks.get(raw_idx)?;
-    parse_navidrome_id(&target.id)?;
+    if parse_navidrome_id(&target.id).is_none() && parse_apple_id(&target.id).is_none() {
+        return None;
+    }
     valid_youtube_fallback(target)?;
     let tracks = load
         .tracks
         .iter()
         .map(|track| {
             let mut next = track.clone();
-            if parse_navidrome_id(&next.id).is_some()
+            if (parse_navidrome_id(&next.id).is_some() || parse_apple_id(&next.id).is_some())
                 && let Some(yt_id) = valid_youtube_fallback(track)
             {
                 next.id = yt_id.to_owned();
@@ -1283,6 +2151,7 @@ fn build_fallback_load(load: &Load, raw_idx: usize) -> Option<Load> {
         playing: load.playing,
         repeat: load.repeat.clone(),
         shuffle: load.shuffle,
+        scrobble: load.scrobble.clone(),
     })
 }
 
@@ -1290,14 +2159,25 @@ fn wire_id_matches(
     entry_wire_id: &str,
     wanted_id: &str,
     fallback_youtube_ids: &HashMap<String, String>,
+    matched_origin_ids: &HashMap<String, String>,
 ) -> bool {
-    entry_wire_id == wanted_id
-        || fallback_youtube_ids
+    if entry_wire_id == wanted_id {
+        return true;
+    }
+    let entry_fb = fallback_youtube_ids.get(entry_wire_id).map(String::as_str);
+    let wanted_fb = fallback_youtube_ids.get(wanted_id).map(String::as_str);
+    if wanted_fb == Some(entry_wire_id)
+        || entry_fb == Some(wanted_id)
+        || (entry_fb.is_some() && entry_fb == wanted_fb)
+    {
+        return true;
+    }
+    matched_origin_ids
+        .get(entry_wire_id)
+        .is_some_and(|origin| origin == wanted_id)
+        || matched_origin_ids
             .get(wanted_id)
-            .is_some_and(|fb| fb == entry_wire_id)
-        || fallback_youtube_ids
-            .get(entry_wire_id)
-            .is_some_and(|fb| fb == wanted_id)
+            .is_some_and(|origin| origin == entry_wire_id)
 }
 
 /// Resolves a `jump` control against the last published `(uid, wire_id)` window without trusting
@@ -1307,6 +2187,7 @@ fn resolve_jump_uid(
     control_id: Option<&str>,
     control_index: Option<i32>,
     fallback_youtube_ids: &HashMap<String, String>,
+    matched_origin_ids: &HashMap<String, String>,
 ) -> Option<String> {
     let hint = control_index
         .filter(|&index| index >= 0)
@@ -1318,14 +2199,13 @@ fn resolve_jump_uid(
     };
     if let Some(index) = hint
         && let Some((uid, wire_id)) = queue_uids.get(index)
-        && wire_id_matches(wire_id, wanted, fallback_youtube_ids)
+        && wire_id_matches(wire_id, wanted, fallback_youtube_ids, matched_origin_ids)
     {
         return Some(uid.clone());
     }
-    let matches = queue_uids
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, wire_id))| wire_id_matches(wire_id, wanted, fallback_youtube_ids));
+    let matches = queue_uids.iter().enumerate().filter(|(_, (_, wire_id))| {
+        wire_id_matches(wire_id, wanted, fallback_youtube_ids, matched_origin_ids)
+    });
     let best = match hint {
         Some(target) => matches.min_by_key(|(idx, _)| idx.abs_diff(target)),
         None => matches.min_by_key(|(idx, _)| *idx),
@@ -1341,7 +2221,9 @@ fn is_playing_or_starting(playback: &Playback) -> bool {
 fn target_provider_slug(wire_id: &str) -> Option<&'static str> {
     if parse_navidrome_id(wire_id).is_some() {
         Some(SUBSONIC_SLUG)
-    } else if is_portable_id(wire_id) {
+    } else if parse_apple_id(wire_id).is_some() {
+        Some(APPLE_SLUG)
+    } else if is_youtube_id(wire_id) {
         Some(YOUTUBE_SLUG)
     } else {
         None
@@ -1351,6 +2233,7 @@ fn target_provider_slug(wire_id: &str) -> Option<&'static str> {
 fn provider_label(slug: &'static str) -> &'static str {
     match slug {
         SUBSONIC_SLUG => "Subsonic / Navidrome",
+        APPLE_SLUG => "Apple Music",
         YOUTUBE_SLUG => "YouTube Music",
         other => other,
     }
@@ -1359,21 +2242,35 @@ fn provider_label(slug: &'static str) -> &'static str {
 fn provider_id_for_slug(wire_id: &str, slug: &str) -> Option<String> {
     match music::credentials::kind(slug) {
         SUBSONIC_SLUG => parse_navidrome_id(wire_id).map(str::to_owned),
-        YOUTUBE_SLUG => (parse_navidrome_id(wire_id).is_none() && is_portable_id(wire_id))
-            .then(|| wire_id.to_owned()),
+        APPLE_SLUG => parse_apple_id(wire_id).map(str::to_owned),
+        YOUTUBE_SLUG => is_youtube_id(wire_id).then(|| wire_id.to_owned()),
         _ => None,
     }
 }
 
-/// Keep every portable neighbor, including repeated occurrences, without waiting
-/// for a network lookup per row. Only the selected track needs resolving now.
-fn portable_window(
+fn override_wire_id(ov: &ActiveOverride) -> Option<String> {
+    let raw_id = ov.substitute.provider_id()?;
+    match ov.kind {
+        APPLE_SLUG => apple_track_id(raw_id),
+        SUBSONIC_SLUG => Some(navidrome_track_id(raw_id)),
+        _ => None,
+    }
+}
+
+/// Like [`portable_window`], and on `APPLE_SLUG` also preserves non-Apple portable neighbor rows
+/// as `playable = false` placeholders so original positions and `Next`/`Previous` survive until
+/// background or lazy matching upgrades them to Apple catalog tracks.
+#[allow(clippy::type_complexity)]
+fn portable_window_for_load(
     songs: &[ConnectTrack],
     index: usize,
     slug: &str,
-) -> Option<(Vec<Track>, usize)> {
+    generation: u64,
+) -> Option<(Vec<Track>, usize, Vec<(usize, TrackId, ConnectTrack)>)> {
+    let apple = music::credentials::kind(slug) == APPLE_SLUG;
     let mut tracks = Vec::new();
     let mut start = None;
+    let mut pending = Vec::new();
     for (i, song) in songs
         .iter()
         .enumerate()
@@ -1384,6 +2281,11 @@ fn portable_window(
         if track.id.is_none() && music::credentials::kind(slug) == YOUTUBE_SLUG {
             track.id = valid_youtube_fallback(song).map(|id| TrackId::Provider(id.to_owned()));
             track.playable = track.id.is_some();
+        } else if track.id.is_none() && apple && i != index && is_portable_id(&song.id) {
+            let placeholder = TrackId::Provider(format!("connect-apple-slot-{generation}-{i}"));
+            track.id = Some(placeholder.clone());
+            track.playable = false;
+            pending.push((i, placeholder, song.clone()));
         }
         if track.id.is_some() {
             if i == index {
@@ -1392,7 +2294,18 @@ fn portable_window(
             tracks.push(track);
         }
     }
-    Some((tracks, start?))
+    Some((tracks, start?, pending))
+}
+
+/// Keep every portable neighbor, including repeated occurrences, without waiting
+/// for a network lookup per row. Only the selected track needs resolving now.
+fn portable_window(
+    songs: &[ConnectTrack],
+    index: usize,
+    slug: &str,
+) -> Option<(Vec<Track>, usize)> {
+    let (tracks, start, _) = portable_window_for_load(songs, index, slug, 0)?;
+    Some((tracks, start))
 }
 
 fn remote_rows(tracks: Vec<Track>, index: usize) -> logic::connect::RemoteWindow {
@@ -1410,11 +2323,38 @@ fn remote_rows(tracks: Vec<Track>, index: usize) -> logic::connect::RemoteWindow
 
 async fn resolve_handoff_tracks(
     client: std::sync::Arc<dyn MusicApi>,
-    mut tracks: Vec<Track>,
+    tracks: Vec<Track>,
     index: usize,
 ) -> Option<(Vec<Track>, usize)> {
+    resolve_handoff_tracks_with_timeout(client, tracks, index, HANDOFF_TRACK_TIMEOUT).await
+}
+
+async fn resolve_handoff_tracks_with_timeout(
+    client: std::sync::Arc<dyn MusicApi>,
+    mut tracks: Vec<Track>,
+    index: usize,
+    timeout: Duration,
+) -> Option<(Vec<Track>, usize)> {
+    let wire_isrc = tracks.get(index)?.meta.isrc.clone();
     let id = tracks.get(index)?.provider_id()?;
-    let target = client.track(id).await.ok().filter(|track| track.playable)?;
+    let resolved = match tokio::time::timeout(timeout, client.track(id)).await {
+        Ok(result) => result.ok(),
+        Err(_) => {
+            log::warn!(
+                "bitchord: timed out resolving track {id} within {}s handoff budget",
+                timeout.as_secs()
+            );
+            return None;
+        }
+    };
+    let mut target = resolved.filter(|track| track.playable)?;
+    // Preserve ISRC sent on the Connect wire when the target provider's track metadata omits it
+    // (for example YouTube tracks that will subsequently be matched onto Apple Music).
+    if target.meta.isrc.is_none()
+        && let Some(isrc) = wire_isrc
+    {
+        target.meta.edit(|meta| meta.isrc = Some(isrc));
+    }
     tracks[index] = target;
     Some((tracks, index))
 }
@@ -1423,17 +2363,89 @@ fn to_connect_track(
     track: &Track,
     session: &Session,
     fallback_youtube_ids: &HashMap<String, String>,
+    active_override: Option<&ActiveOverride>,
 ) -> Option<ConnectTrack> {
     let id = track.id.as_ref()?;
     if id.is_local() {
         return None;
     }
     let raw_id = TrackId::provider(id)?;
+
+    if let Some(ov) = active_override.filter(|ov| &ov.original_id == id)
+        && let Some(wire_id) = override_wire_id(ov)
+    {
+        let sub = &ov.substitute;
+        let artist_id = sub
+            .artist_refs
+            .first()
+            .and_then(|artist| artist.id.as_ref())
+            .filter(|id| Shelf::of(id) == Shelf::Streaming)
+            .map(|id| id.as_str().to_owned());
+        let album = (!sub.album.is_empty())
+            .then(|| sub.album.to_string())
+            .or_else(|| (!track.album.is_empty()).then(|| track.album.to_string()));
+        let album_id = sub
+            .album_id
+            .as_ref()
+            .filter(|id| Shelf::of(id) == Shelf::Streaming)
+            .map(|id| id.as_str().to_owned());
+        let duration = if !sub.duration.is_zero() {
+            sub.duration
+        } else {
+            track.duration
+        };
+        let duration_ms = (!duration.is_zero()).then_some(duration.as_millis() as i64);
+        let thumbnail = match ov.kind {
+            APPLE_SLUG => sub.cover.as_deref().map(str::to_owned),
+            _ => None,
+        }
+        .or_else(|| {
+            track
+                .cover
+                .as_deref()
+                .filter(|_| session.public_art())
+                .map(str::to_owned)
+        });
+        let fallback_youtube_id = if is_youtube_id(raw_id) {
+            Some(raw_id.to_owned())
+        } else {
+            fallback_youtube_ids.get(&wire_id).cloned()
+        };
+        let isrc = sub
+            .meta
+            .isrc
+            .as_deref()
+            .or(track.meta.isrc.as_deref())
+            .and_then(Isrc::read)
+            .map(String::from);
+        return Some(ConnectTrack {
+            id: wire_id,
+            title: if sub.name.is_empty() {
+                track.name.clone()
+            } else {
+                sub.name.clone()
+            },
+            artist: if sub.artists.is_empty() {
+                track.artists.to_string()
+            } else {
+                sub.artists.to_string()
+            },
+            artist_id,
+            album,
+            album_id,
+            duration_ms,
+            thumbnail,
+            explicit: sub.explicit || track.explicit,
+            video: false,
+            fallback_youtube_id,
+            isrc,
+        });
+    }
+
     let wire_id = match music::credentials::kind(session.provider_slug()?) {
         SUBSONIC_SLUG => navidrome_track_id(raw_id),
-        YOUTUBE_SLUG if is_portable_id(raw_id) && parse_navidrome_id(raw_id).is_none() => {
-            raw_id.to_owned()
-        }
+        APPLE_SLUG => apple_track_id(raw_id)?,
+        YOUTUBE_SLUG if is_youtube_id(raw_id) => raw_id.to_owned(),
         _ => return None,
     };
     let artist_id = track
@@ -1455,6 +2467,12 @@ fn to_connect_track(
         .filter(|_| session.public_art())
         .map(str::to_owned);
     let fallback_youtube_id = fallback_youtube_ids.get(&wire_id).cloned();
+    let isrc = track
+        .meta
+        .isrc
+        .as_deref()
+        .and_then(Isrc::read)
+        .map(String::from);
     Some(ConnectTrack {
         id: wire_id,
         title: track.name.clone(),
@@ -1467,6 +2485,7 @@ fn to_connect_track(
         explicit: track.explicit,
         video: false,
         fallback_youtube_id,
+        isrc,
     })
 }
 
@@ -1474,6 +2493,7 @@ fn build_resume_load(
     track: ConnectTrack,
     queue: Option<WireQueue>,
     position_ms: i64,
+    scrobble: Option<ScrobbleHandoff>,
     state: &WireState,
 ) -> Load {
     if let Some(queue) = queue
@@ -1489,6 +2509,7 @@ fn build_resume_load(
             playing: state.playing && !state.ended,
             repeat: state.repeat.clone(),
             shuffle: state.shuffle,
+            scrobble,
         };
     }
     Load {
@@ -1498,6 +2519,7 @@ fn build_resume_load(
         playing: state.playing && !state.ended,
         repeat: state.repeat.clone(),
         shuffle: state.shuffle,
+        scrobble,
     }
 }
 
@@ -1534,6 +2556,7 @@ mod tests {
             explicit: false,
             video: false,
             fallback_youtube_id: fallback_youtube_id.map(str::to_owned),
+            isrc: None,
         }
     }
 
@@ -1544,27 +2567,50 @@ mod tests {
             Some("42")
         );
         assert_eq!(provider_id_for_slug("navidrome:42", "youtube-3"), None);
+        assert_eq!(
+            provider_id_for_slug("apple:1440857781", "apple").as_deref(),
+            Some("1440857781")
+        );
+        assert_eq!(provider_id_for_slug("apple:i.abc", "apple"), None);
+        assert_eq!(provider_id_for_slug("apple:1440857781", "youtube"), None);
+        assert_eq!(target_provider_slug("apple:1440857781"), Some(APPLE_SLUG));
+        assert_eq!(target_provider_slug("apple:i.abc"), None);
     }
 
     #[test]
-    fn build_fallback_load_rewrites_navidrome_tracks_with_valid_youtube_ids() {
+    fn build_fallback_load_rewrites_navidrome_and_apple_tracks_preserving_isrc() {
+        let mut navi = track("navidrome:1", Some("dQw4w9WgXcQ"));
+        navi.isrc = Some("GBARL9300135".into());
+        let mut apple_t = track("apple:1440857781", Some("dQw4w9WgXcQ"));
+        apple_t.isrc = Some("GBARL9300135".into());
         let load = Load {
             tracks: vec![
-                track("navidrome:1", Some("dQw4w9WgXcQ")),
+                navi,
                 track("navidrome:2", None),
                 track("navidrome:3", Some("navidrome:99")),
                 track("abc_123-XYZ", None),
+                apple_t,
+                track("apple:999", Some("apple:888")),
             ],
             index: 0,
             position_ms: 4200,
             playing: true,
             repeat: "all".into(),
             shuffle: true,
+            scrobble: Some(ScrobbleHandoff {
+                listened_ms: 84_000,
+                started_at_ms: 1_700_000_000_000,
+                credited: vec!["lastfm".into()],
+            }),
         };
         let fallbacks = collect_fallback_ids(&load);
-        assert_eq!(fallbacks.len(), 1);
+        assert_eq!(fallbacks.len(), 2);
         assert_eq!(
             fallbacks.get("navidrome:1").map(String::as_str),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            fallbacks.get("apple:1440857781").map(String::as_str),
             Some("dQw4w9WgXcQ")
         );
 
@@ -1573,68 +2619,106 @@ mod tests {
         assert_eq!(rewritten.position_ms, 4200);
         assert_eq!(rewritten.tracks[0].id, "dQw4w9WgXcQ");
         assert_eq!(rewritten.tracks[0].fallback_youtube_id, None);
+        assert_eq!(rewritten.tracks[0].isrc.as_deref(), Some("GBARL9300135"));
         assert_eq!(rewritten.tracks[1].id, "navidrome:2");
         assert_eq!(rewritten.tracks[2].id, "navidrome:3");
         assert_eq!(rewritten.tracks[3].id, "abc_123-XYZ");
+        assert_eq!(rewritten.tracks[4].id, "dQw4w9WgXcQ");
+        assert_eq!(rewritten.tracks[4].isrc.as_deref(), Some("GBARL9300135"));
+        assert_eq!(rewritten.tracks[5].id, "apple:999");
+
+        let rewritten_apple = build_fallback_load(&load, 4).expect("apple fallback load");
+        assert_eq!(rewritten_apple.index, 4);
+        assert_eq!(rewritten_apple.tracks[4].id, "dQw4w9WgXcQ");
+        assert_eq!(
+            rewritten_apple.tracks[4].isrc.as_deref(),
+            Some("GBARL9300135")
+        );
 
         let (tracks, start) =
             portable_window(&rewritten.tracks, 0, YOUTUBE_SLUG).expect("filtered");
         let ids: Vec<_> = tracks.iter().filter_map(Track::provider_id).collect();
-        assert_eq!(ids, vec!["dQw4w9WgXcQ", "abc_123-XYZ"]);
+        assert_eq!(ids, vec!["dQw4w9WgXcQ", "abc_123-XYZ", "dQw4w9WgXcQ"]);
+        assert_eq!(tracks[0].meta.isrc.as_deref(), Some("GBARL9300135"));
         assert_eq!(start, 0);
 
         assert!(build_fallback_load(&load, 1).is_none());
         assert!(build_fallback_load(&load, 2).is_none());
         assert!(build_fallback_load(&load, 3).is_none());
+        assert!(build_fallback_load(&load, 5).is_none());
     }
 
     #[test]
     fn resolve_jump_uid_guards_against_shifted_indices_and_supports_fallbacks() {
         let queue = vec![
-            ("u0".into(), "dQw4w9WgXcQ".into()),
+            ("u0".into(), "apple:1440857781".into()),
             ("u1".into(), "abc_123-XYZ".into()),
             ("u2".into(), "dQw4w9WgXcQ".into()),
-            ("u3".into(), "xyz_987-ABC".into()),
+            ("u3".into(), "apple:999999".into()),
         ];
         let mut fallbacks = HashMap::new();
         fallbacks.insert("navidrome:1".into(), "dQw4w9WgXcQ".into());
+        fallbacks.insert("apple:1440857781".into(), "dQw4w9WgXcQ".into());
+        let mut origins = HashMap::new();
+        origins.insert("apple:999999".into(), "navidrome:2".into());
 
         // Exact match at index.
         assert_eq!(
-            resolve_jump_uid(&queue, Some("abc_123-XYZ"), Some(1), &fallbacks),
+            resolve_jump_uid(&queue, Some("abc_123-XYZ"), Some(1), &fallbacks, &origins),
             Some("u1".into())
         );
-        // Shifted index finds closest matching wire id.
+        // Shifted index finds closest matching wire id (including apple <-> youtube alias).
         assert_eq!(
-            resolve_jump_uid(&queue, Some("dQw4w9WgXcQ"), Some(3), &fallbacks),
+            resolve_jump_uid(&queue, Some("dQw4w9WgXcQ"), Some(3), &fallbacks, &origins),
             Some("u2".into())
         );
-        // Matches via fallback_youtube_id in both directions.
+        // Matches across 3-way navidrome <-> youtube <-> apple aliases.
         assert_eq!(
-            resolve_jump_uid(&queue, Some("navidrome:1"), Some(0), &fallbacks),
+            resolve_jump_uid(&queue, Some("navidrome:1"), Some(0), &fallbacks, &origins),
             Some("u0".into())
         );
         assert_eq!(
-            resolve_jump_uid(&queue, Some("navidrome:1"), Some(3), &fallbacks),
+            resolve_jump_uid(&queue, Some("navidrome:1"), Some(3), &fallbacks, &origins),
             Some("u2".into())
+        );
+        assert_eq!(
+            resolve_jump_uid(
+                &queue,
+                Some("apple:1440857781"),
+                Some(0),
+                &fallbacks,
+                &origins
+            ),
+            Some("u0".into())
+        );
+        // Matches via matched_origin_ids even when there is no YouTube fallback.
+        assert_eq!(
+            resolve_jump_uid(&queue, Some("navidrome:2"), Some(3), &fallbacks, &origins),
+            Some("u3".into())
         );
         // Does not blindly trust index when id does not exist.
         assert_eq!(
-            resolve_jump_uid(&queue, Some("missing_123"), Some(1), &fallbacks),
+            resolve_jump_uid(&queue, Some("missing_123"), Some(1), &fallbacks, &origins),
             None
         );
         // Empty string id is still Some(""), so do not jump blindly to index.
         assert_eq!(
-            resolve_jump_uid(&queue, Some(""), Some(1), &fallbacks),
+            resolve_jump_uid(&queue, Some(""), Some(1), &fallbacks, &origins),
             None
         );
         // Falls back to raw index only when id is None.
         assert_eq!(
-            resolve_jump_uid(&queue, None, Some(1), &fallbacks),
+            resolve_jump_uid(&queue, None, Some(1), &fallbacks, &origins),
             Some("u1".into())
         );
-        assert_eq!(resolve_jump_uid(&queue, None, Some(-1), &fallbacks), None);
-        assert_eq!(resolve_jump_uid(&queue, None, Some(9), &fallbacks), None);
+        assert_eq!(
+            resolve_jump_uid(&queue, None, Some(-1), &fallbacks, &origins),
+            None
+        );
+        assert_eq!(
+            resolve_jump_uid(&queue, None, Some(9), &fallbacks, &origins),
+            None
+        );
     }
 
     #[test]
@@ -1645,7 +2729,13 @@ mod tests {
             index: 12,
             edit: false,
         };
-        let load = build_resume_load(tracks[12].clone(), Some(queue), 4800, &WireState::default());
+        let load = build_resume_load(
+            tracks[12].clone(),
+            Some(queue),
+            4800,
+            None,
+            &WireState::default(),
+        );
         assert!(!load.playing);
         assert_eq!(load.index, 12);
         let (songs, index) =
@@ -1683,6 +2773,7 @@ mod tests {
             repeat: "off".into(),
             shuffle: false,
             rate: 1.5,
+            scrobble: None,
         });
         assert_eq!(phone.estimated_position_ms_at(later), 5_000);
 
@@ -1717,6 +2808,122 @@ mod tests {
         assert_eq!(phone.estimated_position_ms_at(later), 1_200);
         phone.state.as_mut().unwrap().rate = f32::NAN;
         assert_eq!(phone.estimated_position_ms_at(later), 1_200);
+    }
+
+    #[test]
+    fn estimated_scrobble_handoff_extrapolates_clamps_and_freezes_when_not_playing() {
+        let base_time = Instant::now();
+        let later = base_time + Duration::from_millis(5_000);
+        let mut phone = ConnectedPhone {
+            id: "peer-a".into(),
+            name: "Phone".into(),
+            platform: "android".into(),
+            form: "phone".into(),
+            host: "127.0.0.1".into(),
+            port: 47231,
+            state: Some(WireState {
+                active: true,
+                playing: true,
+                buffering: false,
+                ended: false,
+                track: Some(track("dQw4w9WgXcQ", None)),
+                position_ms: 84_000,
+                duration_ms: 90_000,
+                volume: 1.0,
+                repeat: "off".into(),
+                shuffle: false,
+                rate: 1.0,
+                scrobble: Some(ScrobbleHandoff {
+                    listened_ms: 84_000,
+                    started_at_ms: 1_700_000_000_000,
+                    credited: vec!["lastfm".into()],
+                }),
+            }),
+            state_at: Some(base_time),
+            queue: None,
+        };
+
+        let extrapolated = phone.estimated_scrobble_handoff_at(later).unwrap();
+        assert_eq!(extrapolated.listened_ms, 89_000);
+        assert_eq!(extrapolated.started_at_ms, 1_700_000_000_000);
+        assert_eq!(extrapolated.credited, vec!["lastfm"]);
+
+        // Clamps to duration_ms when elapsed exceeds remaining track length.
+        let clamped = phone
+            .estimated_scrobble_handoff_at(base_time + Duration::from_millis(20_000))
+            .unwrap();
+        assert_eq!(clamped.listened_ms, 90_000);
+
+        // Buffering, paused, and ended freeze listened_ms without extrapolating.
+        phone.state.as_mut().unwrap().buffering = true;
+        assert_eq!(
+            phone
+                .estimated_scrobble_handoff_at(later)
+                .unwrap()
+                .listened_ms,
+            84_000
+        );
+        phone.state.as_mut().unwrap().buffering = false;
+        phone.state.as_mut().unwrap().playing = false;
+        assert_eq!(
+            phone
+                .estimated_scrobble_handoff_at(later)
+                .unwrap()
+                .listened_ms,
+            84_000
+        );
+        phone.state.as_mut().unwrap().playing = true;
+        phone.state.as_mut().unwrap().ended = true;
+        assert_eq!(
+            phone
+                .estimated_scrobble_handoff_at(later)
+                .unwrap()
+                .listened_ms,
+            84_000
+        );
+
+        // Empty handoff (0ms listened and no credits) returns None.
+        phone.state.as_mut().unwrap().scrobble = Some(ScrobbleHandoff {
+            listened_ms: 0,
+            started_at_ms: 0,
+            credited: vec![],
+        });
+        assert!(phone.estimated_scrobble_handoff_at(later).is_none());
+    }
+
+    #[test]
+    fn fallback_and_resume_loads_preserve_scrobble_handoff() {
+        let handoff = ScrobbleHandoff {
+            listened_ms: 84_000,
+            started_at_ms: 1_700_000_000_000,
+            credited: vec!["lastfm".into()],
+        };
+        let original = Load {
+            tracks: vec![track("navidrome:42", Some("dQw4w9WgXcQ"))],
+            index: 0,
+            position_ms: 84_000,
+            playing: true,
+            repeat: "off".into(),
+            shuffle: false,
+            scrobble: Some(handoff.clone()),
+        };
+        let fallback = build_fallback_load(&original, 0).expect("fallback load");
+        assert_eq!(fallback.scrobble, Some(handoff.clone()));
+
+        let state = WireState {
+            active: true,
+            playing: true,
+            scrobble: Some(handoff.clone()),
+            ..WireState::default()
+        };
+        let resumed = build_resume_load(
+            track("dQw4w9WgXcQ", None),
+            None,
+            84_000,
+            Some(handoff.clone()),
+            &state,
+        );
+        assert_eq!(resumed.scrobble, Some(handoff));
     }
 }
 

@@ -731,6 +731,23 @@ impl Session {
             .map(|provider| (provider.name(), provider.stored()))
     }
 
+    /// The first stored provider matching `kind` (for example `"apple"` or `"subsonic"`,
+    /// including multi-account siblings), for background lookup or playback priority without
+    /// switching the active session.
+    pub(crate) fn stored_provider(&self, kind: &str) -> Option<Arc<dyn MusicProvider>> {
+        if let Some(active) = self
+            .active
+            .map(|index| &self.providers[index])
+            .filter(|provider| provider.kind() == kind && provider.stored())
+        {
+            return Some(active.clone());
+        }
+        self.providers
+            .iter()
+            .find(|provider| provider.kind() == kind && provider.stored())
+            .cloned()
+    }
+
     pub fn local_slug(&self) -> &'static str {
         self.local_provider.slug()
     }

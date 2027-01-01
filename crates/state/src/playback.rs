@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -72,6 +72,11 @@ enum Intent {
 use crate::on_air::OnAir;
 use crate::queue::{Queue, QueuePlacement};
 use crate::seeking::{Grasp, Place, Scrub, Sought};
+use crate::session::AccountRemoved;
+use crate::source_priority::{
+    APPLE_SLUG, PriorityCache, ResolvedAlternative, SUBSONIC_SLUG, YOUTUBE_SLUG,
+    resolve_alternative, song_ref_for_track,
+};
 use crate::{
     AppSettings, Devices, Elsewhere, Equalizer, Io, Network, Outcome, PlaybackStatus, QueueKind,
     QueuePosition, Session, SessionEvent, SessionState, Shelf, Sonora, Target, Toast, Toasts,
@@ -210,6 +215,34 @@ pub enum PlaybackEvent {
     Seeked,
 }
 
+/// Active higher-priority audio substitute (Navidrome or Apple Music AAC) playing in place of a
+/// lower-priority streaming track while keeping queue order, controls, and fallback intact.
+#[derive(Clone)]
+pub(crate) struct ActiveOverride {
+    pub(crate) kind: &'static str,
+    pub(crate) slug: &'static str,
+    pub(crate) original_id: TrackId,
+    pub(crate) substitute: Track,
+    pub(crate) api: Arc<dyn MusicApi>,
+}
+
+/// Auxiliary streaming engine kept alive for higher-priority override playback.
+struct OverrideEngine {
+    kind: &'static str,
+    slug: &'static str,
+    factory: Arc<dyn PlaybackFactory>,
+    player: Box<dyn Player>,
+    _task: Task<()>,
+}
+
+/// Song metadata, candidate higher-priority providers, and already-failed provider kinds for a
+/// priority lookup.
+struct PriorityPlan {
+    song: music::SongRef,
+    candidates: Vec<(&'static str, Arc<dyn music::MusicProvider>)>,
+    skip_kinds: HashSet<&'static str>,
+}
+
 /// A drag of the volume slider: the level it is at, and the other device that had playback
 /// when it began, `None` for this app.
 struct Slide {
@@ -323,6 +356,12 @@ pub struct Playback {
     on_air: OnAir,
     engine: Option<Box<dyn Player>>,
     local_engine: Option<Box<dyn Player>>,
+    override_engine: Option<OverrideEngine>,
+    active_override: Option<ActiveOverride>,
+    /// Tracks `(original_track_id, provider_kind)` that failed at runtime so immediate retries
+    /// skip straight to the next priority tier (e.g. Navidrome -> Apple -> YouTube) without race.
+    failed_overrides: HashSet<(String, &'static str)>,
+    priority: Arc<tokio::sync::Mutex<PriorityCache>>,
     session: Entity<Session>,
     queue: Entity<Queue>,
     settings: Entity<AppSettings>,
@@ -460,7 +499,30 @@ impl Playback {
         cx.on_app_quit(|this, _| {
             this.task = None;
             this.engine = None;
+            this.override_engine = None;
+            this.active_override = None;
             soloist::stopped()
+        })
+        .detach();
+        cx.subscribe(&session, |this, _, removed: &AccountRemoved, cx| {
+            let kind = music::credentials::kind(removed.0);
+            this.failed_overrides.retain(|(_, k)| *k != kind);
+            if this
+                .override_engine
+                .as_ref()
+                .is_some_and(|engine| engine.slug == removed.0 || engine.kind == kind)
+            {
+                this.retire_override();
+                this.active_override = None;
+                cx.notify();
+            }
+            if let Some(io) = cx.try_global::<Io>().cloned() {
+                let priority = this.priority.clone();
+                let kind = kind.to_owned();
+                drop(io.spawn(async move {
+                    priority.lock().await.clear_kind(&kind);
+                }));
+            }
         })
         .detach();
         cx.subscribe(&session, |this, session, event, cx| match event {
@@ -496,11 +558,14 @@ impl Playback {
             }
             // The online engine gives way to the one that plays downloads, picking the current
             // track up where it was. A provider with none stops streaming altogether.
-            SessionEvent::WentOffline => match session.read(cx).playback() {
-                Some(playback) if this.local_active() => this.start_engine(playback, cx),
-                Some(playback) => this.rebind(playback, cx),
-                None => this.teardown(cx),
-            },
+            SessionEvent::WentOffline => {
+                this.clear_priority_state(cx);
+                match session.read(cx).playback() {
+                    Some(playback) if this.local_active() => this.start_engine(playback, cx),
+                    Some(playback) => this.rebind(playback, cx),
+                    None => this.teardown(cx),
+                }
+            }
             SessionEvent::LocalChanged => {
                 if this.local_engine.is_none()
                     && let Some(playback) = session.read(cx).local_playback()
@@ -549,6 +614,10 @@ impl Playback {
             track: None,
             engine: None,
             local_engine: None,
+            override_engine: None,
+            active_override: None,
+            failed_overrides: HashSet::new(),
+            priority: Arc::new(tokio::sync::Mutex::new(PriorityCache::default())),
             session,
             queue,
             settings,
@@ -927,6 +996,33 @@ impl Playback {
         self.load_after(track, Start::Pick, cx);
     }
 
+    /// Active higher-priority audio substitute (Navidrome or Apple Music AAC) playing for the
+    /// current track, when one is in use.
+    pub(crate) fn active_override(&self) -> Option<&ActiveOverride> {
+        let ov = self.active_override.as_ref()?;
+        (self.track.as_ref().and_then(|t| t.id.as_ref()) == Some(&ov.original_id)).then_some(ov)
+    }
+
+    /// Provider slug actually serving the current streaming track: the active override provider
+    /// (for example `"subsonic"` or `"apple"`) when substituted, otherwise the signed-in session's
+    /// provider slug. Used so per-provider scrobble muting matches actual playback.
+    pub(crate) fn effective_provider_slug(&self, cx: &App) -> Option<&'static str> {
+        self.active_override()
+            .map(|ov| ov.slug)
+            .or_else(|| self.session.read(cx).provider_slug())
+    }
+
+    /// Streaming client and provider track id actually serving the current track when playing
+    /// through an override provider, so provider-side listen reports reach the real server.
+    pub(crate) fn effective_streaming_provider(&self) -> Option<(Arc<dyn MusicApi>, String)> {
+        let ov = self.active_override()?;
+        Some((ov.api.clone(), ov.substitute.provider_id()?.to_owned()))
+    }
+
+    fn override_active(&self) -> bool {
+        self.active_override().is_some()
+    }
+
     /// The engine a track id belongs to: local files have their own.
     fn engine_for(&self, id: &TrackId) -> Option<&dyn Player> {
         match id.plays_locally() {
@@ -936,6 +1032,12 @@ impl Playback {
     }
 
     fn active_engine(&self) -> Option<&dyn Player> {
+        if self.override_active() {
+            return self
+                .override_engine
+                .as_ref()
+                .map(|engine| engine.player.as_ref());
+        }
         self.engine_for(self.track.as_ref()?.id.as_ref()?)
     }
 
@@ -959,7 +1061,7 @@ impl Playback {
     /// what its engine reported about the track's sound, `None` inside until it opened it.
     pub fn track_signal(&self) -> Option<Option<&TrackSignal>> {
         let id = self.track.as_ref()?.id.as_ref()?;
-        self.engine_for(id)?;
+        self.active_engine()?;
         Some(
             self.signals
                 .iter()
@@ -980,19 +1082,95 @@ impl Playback {
         cx.notify();
     }
 
-    /// Pauses the engine the new track does not belong to, so the two never sound at once. A
+    /// Pauses the engines the new track does not belong to, so two never sound at once. A
     /// station that played there is stopped, or its broadcast would keep downloading.
     fn silence_other(&self, id: &TrackId) {
         let other = match id.plays_locally() {
             true => self.engine.as_deref(),
             false => self.local_engine.as_deref(),
         };
-        let Some(engine) = other else {
-            return;
+        let holds = self.listen_mode().holds_place();
+        for engine in other
+            .into_iter()
+            .chain(self.override_engine.as_ref().map(|ov| ov.player.as_ref()))
+        {
+            match holds {
+                true => engine.pause(),
+                false => engine.stop(),
+            }
+        }
+    }
+
+    /// Pauses both the active session engine and local engine before starting override playback.
+    fn silence_primary_and_local(&self) {
+        let holds = self.listen_mode().holds_place();
+        for engine in [self.engine.as_deref(), self.local_engine.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            match holds {
+                true => engine.pause(),
+                false => engine.stop(),
+            }
+        }
+    }
+
+    /// Priority candidates (`Navidrome > Apple Music AAC > YouTube`) to check when the user opted
+    /// into higher-priority playback. Applies on YouTube sessions (checking Navidrome then Apple
+    /// Music) and on Apple Music sessions (checking Navidrome first).
+    fn priority_candidates(&self, track: &Track, cx: &App) -> Option<PriorityPlan> {
+        let id = track.id.as_ref()?;
+        if id.plays_locally() {
+            return None;
+        }
+        let settings = self.settings.read(cx);
+        if !settings.prefer_apple_over_youtube() || settings.offline_mode() {
+            return None;
+        }
+        let session = self.session.read(cx);
+        let active_kind = session.provider_slug().map(music::credentials::kind)?;
+        let ladder: &[&'static str] = match active_kind {
+            YOUTUBE_SLUG => &[SUBSONIC_SLUG, APPLE_SLUG],
+            APPLE_SLUG => &[SUBSONIC_SLUG],
+            _ => return None,
         };
-        match self.listen_mode().holds_place() {
-            true => engine.pause(),
-            false => engine.stop(),
+        let song = song_ref_for_track(track)?;
+        let key = id.to_string();
+        let skip_kinds: HashSet<&'static str> = ladder
+            .iter()
+            .copied()
+            .filter(|kind| self.failed_overrides.contains(&(key.clone(), *kind)))
+            .collect();
+        let mut candidates = Vec::new();
+        for &kind in ladder {
+            if !skip_kinds.contains(kind)
+                && let Some(provider) = session.stored_provider(kind)
+            {
+                candidates.push((kind, provider));
+            }
+        }
+        (!candidates.is_empty()).then_some(PriorityPlan {
+            song,
+            candidates,
+            skip_kinds,
+        })
+    }
+
+    fn clear_priority_state(&mut self, cx: &App) {
+        self.retire_override();
+        self.active_override = None;
+        self.failed_overrides.clear();
+        if let Some(io) = cx.try_global::<Io>().cloned() {
+            let priority = self.priority.clone();
+            drop(io.spawn(async move {
+                priority.lock().await.clear_all();
+            }));
+        }
+    }
+
+    fn retire_override(&mut self) {
+        if let Some(ov) = self.override_engine.take() {
+            retire(Some(ov.player));
         }
     }
 
@@ -1009,6 +1187,9 @@ impl Playback {
         let Some(id) = track.id.as_ref() else {
             return;
         };
+        if self.override_active() && !id.plays_locally() {
+            return;
+        }
         if self.engine_for(id).is_none() {
             return;
         }
@@ -1073,6 +1254,7 @@ impl Playback {
         if self.engine_for(&id).is_none() {
             return;
         }
+        self.active_override = None;
         self.silence_other(&id);
         if !matches!(start, Start::Segue | Start::Retry) {
             self.failures = 0;
@@ -1103,24 +1285,197 @@ impl Playback {
             .unwrap_or_default()
             .max(start.debounce());
 
+        let priority_job = self
+            .priority_candidates(track, cx)
+            .zip(cx.try_global::<Io>().cloned());
+
         self.load = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
+            if let Some((plan, io)) = priority_job {
+                let (still_active, priority_cache) = this
+                    .update(cx, |this, cx| {
+                        if this.intent == Intent::Pause {
+                            this.hold(at, cx);
+                            return (false, None);
+                        }
+                        if this.track.as_ref().and_then(|t| t.id.as_ref()) != Some(&id) {
+                            return (false, None);
+                        }
+                        (true, Some(this.priority.clone()))
+                    })
+                    .unwrap_or((false, None));
+                if !still_active {
+                    return;
+                }
+                if let Some(cache) = priority_cache {
+                    let original_key = id.to_string();
+                    let found = io
+                        .spawn(resolve_alternative(
+                            cache,
+                            original_key,
+                            plan.song,
+                            plan.candidates,
+                            plan.skip_kinds,
+                        ))
+                        .await
+                        .ok()
+                        .flatten();
+                    this.update(cx, |this, cx| {
+                        if this.track.as_ref().and_then(|t| t.id.as_ref()) != Some(&id) {
+                            return;
+                        }
+                        if this.intent == Intent::Pause {
+                            return this.hold(at, cx);
+                        }
+                        if let Some(alt) = found {
+                            let failed_kind = alt.kind;
+                            if this.start_override_track(&id, alt, at, cx) {
+                                return;
+                            }
+                            this.continue_after_override_failure(&id, failed_kind, at, cx);
+                            return;
+                        }
+                        this.load_on_primary(&id, at, start, cx);
+                    })
+                    .ok();
+                    return;
+                }
+            }
             this.update(cx, |this, cx| {
                 if this.intent == Intent::Pause {
                     return this.hold(at, cx);
                 }
-                let Some(engine) = this.engine_for(&id) else {
-                    return;
-                };
-                this.line_up(engine, cx);
-                engine.within(this.collection_for(&id, cx).as_ref());
-                if let Err(error) = engine.load(&id, at, start == Start::Segue) {
-                    let reason = crate::blamed(&error, cx);
-                    this.failed(reason, cx);
-                }
+                this.load_on_primary(&id, at, start, cx);
             })
             .ok();
         }));
+    }
+
+    /// Loads `id` directly on the primary (or local) engine without priority substitution.
+    fn load_on_primary(
+        &mut self,
+        id: &TrackId,
+        at: Duration,
+        start: Start,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_override = None;
+        self.silence_other(id);
+        let Some(engine) = self.engine_for(id) else {
+            return;
+        };
+        self.line_up(engine, cx);
+        engine.within(self.collection_for(id, cx).as_ref());
+        if let Err(error) = engine.load(id, at, start == Start::Segue) {
+            let reason = crate::blamed(&error, cx);
+            self.failed(reason, cx);
+        }
+    }
+
+    /// Starts playing `alt` on the auxiliary override engine for `original_id`. Returns `false`
+    /// if the engine failed to accept the load so the caller can fall back to the primary engine.
+    fn start_override_track(
+        &mut self,
+        original_id: &TrackId,
+        alt: ResolvedAlternative,
+        at: Duration,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(substitute_id) = alt.track.id.clone() else {
+            return false;
+        };
+        let needs_start = self
+            .override_engine
+            .as_ref()
+            .is_none_or(|engine| engine.slug != alt.slug);
+        if needs_start {
+            self.start_override_engine(alt.kind, alt.slug, alt.playback, cx);
+        }
+        self.silence_primary_and_local();
+        self.active_override = Some(ActiveOverride {
+            kind: alt.kind,
+            slug: alt.slug,
+            original_id: original_id.clone(),
+            substitute: alt.track,
+            api: alt.api,
+        });
+        let Some(engine) = self.override_engine.as_ref() else {
+            self.active_override = None;
+            return false;
+        };
+        if let Err(error) = engine.player.load(&substitute_id, at, false) {
+            log::warn!(
+                "playback: {} override failed to start for {original_id}: {error:#}",
+                alt.kind
+            );
+            self.mark_override_failed(original_id, alt.kind, cx);
+            self.active_override = None;
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    /// Continues down the priority ladder after `failed_kind` fails for `original_id` (for
+    /// example Navidrome -> Apple Music AAC -> YouTube), preserving `at`.
+    fn continue_after_override_failure(
+        &mut self,
+        original_id: &TrackId,
+        failed_kind: &'static str,
+        at: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        self.mark_override_failed(original_id, failed_kind, cx);
+        if let Some(track) = self
+            .track
+            .clone()
+            .filter(|track| track.id.as_ref() == Some(original_id))
+            && self.priority_candidates(&track, cx).is_some()
+        {
+            self.load_from(&track, at, Start::Retry, cx);
+            return;
+        }
+        self.load_on_primary(original_id, at, Start::Retry, cx);
+    }
+
+    fn start_override_engine(
+        &mut self,
+        kind: &'static str,
+        slug: &'static str,
+        factory: Arc<dyn PlaybackFactory>,
+        cx: &mut Context<Self>,
+    ) {
+        self.retire_override();
+        let (player, mut events) = factory.start(self.config());
+        player.repeat(self.repeat(cx));
+        let task = cx.spawn(async move |this, cx| {
+            while let Some(event) = events.next().await {
+                if this
+                    .update(cx, |this, cx| this.on_override_event(slug, event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.override_engine = Some(OverrideEngine {
+            kind,
+            slug,
+            factory,
+            player,
+            _task: task,
+        });
+    }
+
+    fn mark_override_failed(&mut self, original_id: &TrackId, kind: &'static str, cx: &App) {
+        let key = original_id.to_string();
+        self.failed_overrides.insert((key.clone(), kind));
+        if let Some(io) = cx.try_global::<Io>().cloned() {
+            let priority = self.priority.clone();
+            drop(io.spawn(async move {
+                priority.lock().await.mark_failed(&key, kind);
+            }));
+        }
     }
 
     /// Replaces the queue with `tracks` and plays the one at `index`. Tracks from a provider's
@@ -2177,6 +2532,9 @@ impl Playback {
         if let Some(engine) = &self.engine {
             engine.repeat(repeat);
         }
+        if let Some(engine) = &self.override_engine {
+            engine.player.repeat(repeat);
+        }
         self.keep_going(cx);
         cx.notify();
     }
@@ -2309,6 +2667,9 @@ impl Playback {
         self.fetch = None;
         for engine in [&self.engine, &self.local_engine].into_iter().flatten() {
             engine.pause();
+        }
+        if let Some(engine) = &self.override_engine {
+            engine.player.pause();
         }
         self.queue.update(cx, |queue, cx| queue.finish(cx));
         cx.notify();
@@ -2521,6 +2882,9 @@ impl Playback {
         let Some(track) = self.track.clone() else {
             return;
         };
+        if self.priority_candidates(&track, cx).is_some() {
+            return;
+        }
         // A station held paused would download the broadcast the whole time, so play tunes in
         let Some(id) = track
             .id
@@ -3227,7 +3591,7 @@ impl Playback {
         self.seek(seek_target(at, total, forward), cx);
     }
 
-    /// Sends the gain for the current level to both engines.
+    /// Sends the gain for the current level to every running engine.
     fn apply_gain(&self) {
         let level = gain(self.level);
         if let Some(engine) = self.engine.as_ref() {
@@ -3235,6 +3599,9 @@ impl Playback {
         }
         if let Some(engine) = self.local_engine.as_ref() {
             engine.set_gain(level);
+        }
+        if let Some(engine) = self.override_engine.as_ref() {
+            engine.player.set_gain(level);
         }
     }
 
@@ -3462,6 +3829,22 @@ impl Playback {
             Some(true) if refetch => self.reopen(false, None, false, cx),
             _ => {}
         }
+        match self
+            .override_engine
+            .as_ref()
+            .map(|engine| engine.player.retune(tuning))
+        {
+            Some(false) => self.restart_override_output(None, cx),
+            Some(true) if refetch && self.override_active() => {
+                let at = self.live_position();
+                if let Some(track) = self.track.clone()
+                    && self.intent == Intent::Play
+                {
+                    self.load_from(&track, at, Start::Pick, cx);
+                }
+            }
+            _ => {}
+        }
         cx.notify();
     }
 
@@ -3498,6 +3881,52 @@ impl Playback {
     pub(crate) fn restart_outputs(&mut self, cx: &mut Context<Self>) {
         self.restart_output(false, None, cx);
         self.restart_output(true, None, cx);
+        self.restart_override_output(None, cx);
+    }
+
+    /// Rebuilds the auxiliary override engine on the current audio output device, resuming the
+    /// substituted track where it stood if it was playing.
+    fn restart_override_output(
+        &mut self,
+        heard: Option<(TrackId, Duration)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((kind, slug, factory)) = self
+            .override_engine
+            .as_ref()
+            .map(|engine| (engine.kind, engine.slug, engine.factory.clone()))
+        else {
+            return;
+        };
+        let active = self.active_override().cloned();
+        let at = heard
+            .filter(|(id, _)| active.as_ref().and_then(|ov| ov.substitute.id.as_ref()) == Some(id))
+            .map(|(_, at)| at)
+            .unwrap_or_else(|| self.live_position());
+        let playing = match self.state {
+            PlaybackState::Playing => Some(true),
+            PlaybackState::Loading | PlaybackState::Paused => Some(self.intent == Intent::Play),
+            PlaybackState::Idle => Some(false),
+            PlaybackState::Failed(_) => None,
+        };
+        self.start_override_engine(kind, slug, factory, cx);
+        if let Some(ov) = active {
+            if playing == Some(true)
+                && let Some(sub_id) = ov.substitute.id.as_ref()
+                && let Some(engine) = self.override_engine.as_ref()
+                && let Err(error) = engine.player.load(sub_id, at, false)
+            {
+                log::warn!(
+                    "playback: cannot reload {} override after output change: {error:#}",
+                    ov.kind
+                );
+                self.mark_override_failed(&ov.original_id, ov.kind, cx);
+                self.load_on_primary(&ov.original_id, at, Start::Retry, cx);
+            } else if playing == Some(false) {
+                self.resume_at = Some(at);
+                self.resume_ready = false;
+            }
+        }
     }
 
     /// Rebuilds the streaming engine when it plays through a program that stays on the device it
@@ -3782,10 +4211,81 @@ impl Playback {
         }
     }
 
+    /// Applies what an auxiliary higher-priority override engine reports. Runtime failures fall
+    /// back immediately to the original track on the primary engine, preserving seek position.
+    fn on_override_event(
+        &mut self,
+        slug: &'static str,
+        event: BackendEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if let BackendEvent::OutputChanged { heard } = event {
+            if self
+                .override_engine
+                .as_ref()
+                .is_some_and(|engine| engine.slug == slug)
+            {
+                self.restart_override_output(heard, cx);
+            }
+            return;
+        }
+        let Some(ov) = self.active_override().filter(|ov| ov.slug == slug).cloned() else {
+            return;
+        };
+        let Some(sub_id) = ov.substitute.id.as_ref() else {
+            return;
+        };
+        if let BackendEvent::Signal { id, track } = event {
+            if &id == sub_id {
+                self.learn_signal(ov.original_id, track, cx);
+            }
+            return;
+        }
+        if let Some(event_id) = event.id()
+            && event_id != sub_id
+        {
+            return;
+        }
+        match &event {
+            BackendEvent::Unavailable { .. }
+            | BackendEvent::Refused
+            | BackendEvent::Gated
+            | BackendEvent::Unsubscribed { .. }
+            | BackendEvent::Blocked => {
+                log::warn!(
+                    "playback: {} override failed for {}, falling back down priority ladder",
+                    ov.kind,
+                    ov.original_id
+                );
+                let at = self.live_position();
+                if let Some(engine) = self.override_engine.as_ref() {
+                    engine.player.stop();
+                }
+                self.active_override = None;
+                self.continue_after_override_failure(&ov.original_id, ov.kind, at, cx);
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        let remapped = remap_event_id(event, ov.original_id);
+        self.on_backend_event_inner(remapped, false, true, cx);
+    }
+
     /// Applies what an engine reports. Events from the engine not playing the current track,
     /// or about another track, are dropped, so a late event from a previous load cannot move
     /// the clock.
     fn on_backend_event(&mut self, event: BackendEvent, local: bool, cx: &mut Context<Self>) {
+        self.on_backend_event_inner(event, local, false, cx);
+    }
+
+    fn on_backend_event_inner(
+        &mut self,
+        event: BackendEvent,
+        local: bool,
+        from_override: bool,
+        cx: &mut Context<Self>,
+    ) {
         // an engine whose output has to reopen is rebuilt whether it plays the current track
         // or sits idle, since a dead engine would take the next track and play nothing
         if let BackendEvent::OutputChanged { heard } = event {
@@ -3805,7 +4305,9 @@ impl Playback {
             }
             return;
         }
-        if local != self.local_active() {
+        let expected_local = self.local_active();
+        let expected_override = !expected_local && self.override_active();
+        if local != expected_local || from_override != expected_override {
             return;
         }
         let current_id = self.track.as_ref().and_then(|track| track.id.as_ref());
@@ -4108,6 +4610,9 @@ impl Playback {
     fn teardown(&mut self, cx: &mut Context<Self>) {
         self.task = None;
         self.engine = None;
+        self.retire_override();
+        self.active_override = None;
+        self.failed_overrides.clear();
         self.signals.retain(|(id, _)| id.plays_locally());
         self.on_air.forget_covers();
 
@@ -4120,6 +4625,7 @@ impl Playback {
     /// Lets go of the current track and everything asked of an engine for it.
     fn unload(&mut self) {
         self.load = None;
+        self.active_override = None;
         self.fetch = None;
         self.sought = None;
         self.warm = None;
@@ -4460,5 +4966,54 @@ fn retire(engine: Option<Box<dyn Player>>) {
         .spawn(move || drop(engine));
     if let Err(error) = spawned {
         log::warn!("playback: cannot retire the old engine off the main thread: {error}");
+    }
+}
+
+/// Rewrites an auxiliary override engine's track id back onto the original queue track id so
+/// `Playback`'s state machine, clock, seek tracking, and observers stay consistent.
+fn remap_event_id(event: BackendEvent, original_id: TrackId) -> BackendEvent {
+    let replace = |id: Option<TrackId>| id.map(|_| original_id.clone());
+    match event {
+        BackendEvent::Loading { id, at } => BackendEvent::Loading {
+            id: replace(id),
+            at,
+        },
+        BackendEvent::Playing { id, at } => BackendEvent::Playing {
+            id: replace(id),
+            at,
+        },
+        BackendEvent::Paused { id, at } => BackendEvent::Paused {
+            id: replace(id),
+            at,
+        },
+        BackendEvent::Position { id, at } => BackendEvent::Position {
+            id: replace(id),
+            at,
+        },
+        BackendEvent::Seeked { id, at } => BackendEvent::Seeked {
+            id: replace(id),
+            at,
+        },
+        BackendEvent::Length { id, duration } => BackendEvent::Length {
+            id: replace(id),
+            duration,
+        },
+        BackendEvent::Downloaded { id } => BackendEvent::Downloaded { id: replace(id) },
+        BackendEvent::Titled { id, title } => BackendEvent::Titled {
+            id: replace(id),
+            title,
+        },
+        BackendEvent::Ended { id } => BackendEvent::Ended { id: replace(id) },
+        BackendEvent::SteppedBack { id } => BackendEvent::SteppedBack { id: replace(id) },
+        BackendEvent::Unavailable { id, cause } => BackendEvent::Unavailable {
+            id: replace(id),
+            cause,
+        },
+        BackendEvent::Throttled { id } => BackendEvent::Throttled { id: replace(id) },
+        BackendEvent::Signal { track, .. } => BackendEvent::Signal {
+            id: original_id,
+            track,
+        },
+        other => other,
     }
 }

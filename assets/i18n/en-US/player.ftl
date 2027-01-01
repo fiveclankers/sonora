@@ -104,6 +104,10 @@ bitchord-connect-manual-section = Connect by IP or Tailscale
 bitchord-connect-manual-hint = 192.168.1.42:47231
 bitchord-connect-connect = Connect
 bitchord-connect-phone-row = { $name }, { $status }
+bitchord-connect-playback-section = Playback priority
+bitchord-connect-prefer-apple = Prefer Apple Music AAC over YouTube
+bitchord-connect-prefer-apple-detail = Plays matched Connect tracks on this computer through Navidrome > Apple Music AAC > YouTube when signed in.
+bitchord-connect-prefer-apple-sign-in = Sign in to Apple Music in Accounts to upgrade matched YouTube tracks on this computer; falls back to YouTube otherwise.
 fullscreen-artwork = Artwork
 fullscreen-panels = Now playing views
 

@@ -6,9 +6,11 @@
 //! play counts and now-playing list. A listen waits in a backlog until its service takes it, so
 //! one made offline is sent once the service can be reached.
 
-use std::time::{Duration, Instant, SystemTime};
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use archive::backlog::{self, Backlog, Submit};
+use bitchord_connect::ScrobbleHandoff;
 use futures::future::join_all;
 use gpui::{App, Context, Entity, SharedString, Task};
 use logic::connect::collection_of;
@@ -28,9 +30,235 @@ use storage::Database;
 
 use crate::playback::PlaybackEvent;
 use crate::{
-    AppSettings, Io, Library, LibraryEvent, Network, Outcome, Playback, PlaybackState, Reconnected,
-    Reloaded, Session, SessionEvent, Shelf, Toast, Toasts, join,
+    AppSettings, Io, Library, LibraryEvent, Network, Outcome, Playback, PlaybackState,
+    QueuePosition, Reconnected, Reloaded, Session, SessionEvent, Shelf, Toast, Toasts, join,
 };
+
+/// How long a staged cross-device handoff remains valid waiting for its matching track to start.
+const HANDOFF_TTL: Duration = Duration::from_secs(30);
+/// Earliest plausible wall-clock start timestamp (2002-10-01 UTC) accepted from a handoff.
+const MIN_HANDOFF_STARTED_AT_MS: i64 = 1_033_430_400_000;
+/// Maximum listened duration accepted from a handoff when track duration is unknown.
+const MAX_UNKNOWN_DURATION_HANDOFF_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// One-shot cross-device scrobble handoff waiting for the matching transferred track to start.
+#[derive(Clone, Debug)]
+struct PendingHandoff {
+    track: TrackId,
+    handoff: ScrobbleHandoff,
+    staged_at: Instant,
+}
+
+/// Identifies one local play instance so pause/resume and seek+rebuffer reuse the same listen,
+/// while selecting the same track again or advancing to a second queue copy starts a new listen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlayIdentity {
+    track: TrackId,
+    queue_uid: Option<String>,
+    starts: u64,
+}
+
+/// Outcome of attempting to consume a staged cross-device handoff when a fresh play begins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AppliedHandoff {
+    listened: Duration,
+    started: SystemTime,
+    credited: BTreeSet<String>,
+}
+
+/// Pure play-ownership and elapsed-listen tracker used by [`Scrobbling`].
+///
+/// Tracks only actual local playback stretches (seeks and pauses add nothing), drops active state
+/// immediately when a remote device becomes the playback owner, distinguishes a pause/resume from
+/// a legitimate repeat listen via [`PlayIdentity`], and imports a matching cross-device handoff
+/// at most once.
+#[derive(Debug, Default)]
+struct PlaySession {
+    identity: Option<PlayIdentity>,
+    listened: Duration,
+    since: Option<Instant>,
+    reported: bool,
+    pending_handoff: Option<PendingHandoff>,
+    // Preserve credits across round trips, even for services absent on this device.
+    inherited_credits: BTreeSet<String>,
+}
+
+impl PlaySession {
+    fn current(&self) -> Option<&TrackId> {
+        self.identity.as_ref().map(|id| &id.track)
+    }
+
+    fn matches(&self, candidate: &PlayIdentity) -> bool {
+        self.identity.as_ref() == Some(candidate)
+    }
+
+    /// Stages a one-shot handoff for `track`. Empty handoffs (no listened time and no credited
+    /// services) clear any previous staged handoff instead.
+    fn stage_handoff(&mut self, track: TrackId, handoff: ScrobbleHandoff, now: Instant) {
+        if handoff.listened_ms <= 0 && handoff.credited.is_empty() {
+            self.pending_handoff = None;
+            return;
+        }
+        self.pending_handoff = Some(PendingHandoff {
+            track,
+            handoff,
+            staged_at: now,
+        });
+    }
+
+    fn clear_pending_handoff(&mut self) {
+        self.pending_handoff = None;
+    }
+
+    /// Starts or resumes `candidate`. Returns `(resumed, applied_handoff)`.
+    ///
+    /// A staged handoff is consumed at most once on a fresh, non-resumed start whose track matches
+    /// within [`HANDOFF_TTL`]. Any non-matching or expired staged handoff is discarded immediately
+    /// so it can never leak onto an unrelated song, seek, or later repeat.
+    fn begin_with_handoff(
+        &mut self,
+        candidate: PlayIdentity,
+        track_duration: Duration,
+        now_instant: Instant,
+        now_wall: SystemTime,
+    ) -> (bool, Option<AppliedHandoff>) {
+        if self.matches(&candidate) {
+            return (true, None);
+        }
+        let pending = self.pending_handoff.take();
+        let applied = pending.and_then(|pending| {
+            let fresh = now_instant.saturating_duration_since(pending.staged_at) <= HANDOFF_TTL;
+            if !fresh || pending.track != candidate.track {
+                return None;
+            }
+            let max_ms = if !track_duration.is_zero() {
+                track_duration.as_millis() as u64
+            } else {
+                MAX_UNKNOWN_DURATION_HANDOFF_MS
+            };
+            let listened_ms = (pending.handoff.listened_ms.max(0) as u64).min(max_ms);
+            let started = parse_handoff_started_at(pending.handoff.started_at_ms, now_wall);
+            let services = scrobble::services();
+            let credited = pending
+                .handoff
+                .credited
+                .into_iter()
+                .filter(|slug| {
+                    matches!(slug.as_str(), "navidrome" | "resonance")
+                        || services.iter().any(|service| service.id() == slug)
+                })
+                .collect::<BTreeSet<_>>();
+            Some(AppliedHandoff {
+                listened: Duration::from_millis(listened_ms),
+                started,
+                credited,
+            })
+        });
+
+        self.inherited_credits = applied
+            .as_ref()
+            .map(|a| a.credited.clone())
+            .unwrap_or_default();
+        self.identity = Some(candidate);
+        self.listened = applied.as_ref().map_or(Duration::ZERO, |a| a.listened);
+        self.since = None;
+        self.reported = false;
+        (false, applied)
+    }
+
+    /// Opens or closes the active local listening stretch at `now`.
+    fn follow(&mut self, playing: bool, now: Instant) {
+        match (playing, self.since) {
+            (true, None) => self.since = Some(now),
+            (false, Some(since)) => {
+                self.listened += now.saturating_duration_since(since);
+                self.since = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Total local playback duration accumulated for the current play at `now`.
+    fn elapsed(&self, now: Instant) -> Duration {
+        self.listened
+            + self
+                .since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+
+    /// Clears the active play (on track end, sign-out, or handoff to a remote playback owner).
+    fn clear(&mut self) {
+        self.identity = None;
+        self.inherited_credits.clear();
+        self.listened = Duration::ZERO;
+        self.since = None;
+        self.reported = false;
+    }
+
+    /// Builds a privacy-safe [`ScrobbleHandoff`] snapshot (never containing account names/tokens).
+    fn export_handoff(
+        &self,
+        now: Instant,
+        started: SystemTime,
+        credited_services: impl IntoIterator<Item = String>,
+    ) -> Option<ScrobbleHandoff> {
+        self.identity.as_ref()?;
+        let listened_ms = self.elapsed(now).as_millis().min(i64::MAX as u128) as i64;
+        let credited: Vec<String> = credited_services
+            .into_iter()
+            .chain(self.inherited_credits.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if listened_ms <= 0 && credited.is_empty() {
+            return None;
+        }
+        let started_at_ms = started
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+            .unwrap_or(0);
+        Some(ScrobbleHandoff {
+            listened_ms,
+            started_at_ms,
+            credited,
+        })
+    }
+}
+
+fn parse_handoff_started_at(started_at_ms: i64, fallback: SystemTime) -> SystemTime {
+    if started_at_ms < MIN_HANDOFF_STARTED_AT_MS {
+        return fallback;
+    }
+    let candidate = UNIX_EPOCH + Duration::from_millis(started_at_ms as u64);
+    // Reject implausibly far-future timestamps (> 5 minutes ahead of wall clock).
+    let max_wall = fallback + Duration::from_secs(5 * 60);
+    if candidate > max_wall {
+        fallback
+    } else {
+        candidate
+    }
+}
+
+/// Whether another device (such as a paired BitChord phone or Spotify Connect speaker) owns
+/// playback. A local Soloist Jam (`ours == true`) is not treated as a remote owner.
+fn is_remote_owner(steered: Option<&crate::Elsewhere>) -> bool {
+    steered.is_some_and(|remote| !remote.ours)
+}
+
+/// Whether direct submissions to a specific linked scrobbling service should be muted for `track`.
+/// Local files always pass through; streaming tracks follow both the legacy per-provider mute-all
+/// switch and per-service opt-outs keyed by the effective playing provider slug (including a
+/// matched Navidrome override).
+fn direct_scrobble_muted(
+    track: Option<&TrackId>,
+    provider_scrobbles_service: Option<bool>,
+) -> bool {
+    let Some(id) = track else {
+        return false;
+    };
+    !id.is_local() && provider_scrobbles_service == Some(false)
+}
 
 /// What the settings row says when a link did not go through. The failure itself is in the log.
 const FAILED: &str = "settings-scrobble-failed";
@@ -345,17 +573,15 @@ pub struct Scrobbling {
     io: Io,
     rows: Vec<ScrobbleRow>,
     play: Option<Play>,
-    current: Option<TrackId>,
+    /// Tracks active local play identity, actual elapsed listen time, and provider-report state.
+    /// Seeks and pauses add nothing, and handoff to a remote owner clears it immediately.
+    active: PlaySession,
     started: SystemTime,
-    /// How long the current play has played in the stretches that already ended. Seeks add
-    /// nothing, so skipping ahead never earns a listen.
-    listened: Duration,
-    /// When the stretch playing right now began, `None` while paused or loading.
-    since: Option<Instant>,
     /// The parts of the track the current play was heard in.
     heard: Heard,
-    /// Whether the current play has already gone to the provider it came from.
-    reported: bool,
+    /// Last observed per-row mute state so toggling provider or per-service switches updates
+    /// now-playing immediately without re-sending on unrelated settings edits.
+    was_muted: Vec<bool>,
     /// Where the current track was last heard, for the report that says it stopped.
     position: Duration,
     /// The current track's length, which tells a track that played out from one left early.
@@ -398,6 +624,8 @@ impl Scrobbling {
         // a service taken off the list by hand drops the changes already queued for it
         cx.subscribe(&settings, |this, _, _: &Reloaded, cx| this.rebuild(cx))
             .detach();
+        cx.observe(&settings, |this, _, cx| this.sync_mute(cx))
+            .detach();
         cx.subscribe(library, |this, _, event, _| {
             if let LibraryEvent::TrackFavoriteChanged(track, saved) = event {
                 for row in &this.rows {
@@ -419,7 +647,7 @@ impl Scrobbling {
         .detach();
         // the next account's client may already be in place, so the play cannot be handed over
         cx.subscribe(&session, |this, _, event, _| {
-            let streaming = this.current.as_ref().is_some_and(|id| !id.is_local());
+            let streaming = this.active.current().is_some_and(|id| !id.is_local());
             if matches!(event, SessionEvent::SignedOut) && streaming {
                 this.left = Cause::Listener;
                 this.forget();
@@ -454,12 +682,10 @@ impl Scrobbling {
             io: io.clone(),
             rows,
             play: None,
-            current: None,
+            active: PlaySession::default(),
             started: SystemTime::now(),
-            listened: Duration::ZERO,
-            since: None,
             heard: Heard::default(),
-            reported: false,
+            was_muted: Vec::new(),
             position: Duration::ZERO,
             length: Duration::ZERO,
             began: Cause::Listener,
@@ -672,13 +898,100 @@ impl Scrobbling {
         self.rebuild(cx);
     }
 
+    /// Stages a one-shot cross-device scrobble handoff for `track` arriving over Connect.
+    pub(crate) fn stage_handoff(&mut self, track: TrackId, handoff: ScrobbleHandoff) {
+        self.active.stage_handoff(track, handoff, Instant::now());
+    }
+
+    /// Clears any unconsumed cross-device handoff (for example if an incoming load is cancelled).
+    pub(crate) fn clear_pending_handoff(&mut self) {
+        self.active.clear_pending_handoff();
+    }
+
+    /// Exports the active local play's scrobble progress and canonical credited service slugs for
+    /// Connect `State` and `Load`. Never exports while mirroring a remote device, and never
+    /// includes account identifiers, usernames, keys, or tokens.
+    pub(crate) fn export_handoff(&self, cx: &App) -> Option<ScrobbleHandoff> {
+        if self.remote_owns(cx) || self.active.current().is_none() {
+            return None;
+        }
+        let mut credited: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|row| row.sent)
+            .map(|row| row.id().to_owned())
+            .collect();
+        let effective_slug = self.playback.read(cx).effective_provider_slug(cx);
+        let is_subsonic = effective_slug
+            .map(music::credentials::kind)
+            .is_some_and(|kind| kind == crate::source_priority::SUBSONIC_SLUG);
+        if self.active.reported && is_subsonic {
+            credited.push("navidrome".to_owned());
+            for row in &self.rows {
+                if self.service_muted(row.id(), cx) {
+                    credited.push(row.id().to_owned());
+                }
+            }
+        }
+        self.active
+            .export_handoff(Instant::now(), self.started, credited)
+    }
+
+    /// Whether another device currently owns playback, so this desktop is only a remote/mirror.
+    fn remote_owns(&self, cx: &App) -> bool {
+        is_remote_owner(self.playback.read(cx).steered(cx).as_ref())
+    }
+
+    /// Reads the current local play's identity from `Playback`.
+    fn current_identity(&self, track: &Track, cx: &App) -> Option<PlayIdentity> {
+        let track_id = track.id.clone()?;
+        let playback = self.playback.read(cx);
+        Some(PlayIdentity {
+            track: track_id,
+            queue_uid: playback.queue_uid(QueuePosition::Current, cx),
+            starts: playback.starts(),
+        })
+    }
+
+    fn current_mute_mask(&self, cx: &App) -> Vec<bool> {
+        self.rows
+            .iter()
+            .map(|row| self.service_muted(row.id(), cx))
+            .collect()
+    }
+
+    /// Updates now-playing visibility when the user toggles the per-provider or per-service
+    /// scrobble switch mid-track, without re-sending on unrelated settings edits.
+    fn sync_mute(&mut self, cx: &App) {
+        let mask = self.current_mute_mask(cx);
+        if mask == self.was_muted {
+            return;
+        }
+        let any_muted = mask.iter().any(|&muted| muted);
+        self.was_muted = mask;
+        if self.active.current().is_none() || self.remote_owns(cx) {
+            return;
+        }
+        if any_muted || *self.playback.read(cx).state() == PlaybackState::Playing {
+            self.show(cx);
+        }
+    }
+
     /// Starts a play and reports it to every live service. A pause and resume of the same track
     /// keeps the original start time, so the listen is timed from when it really began.
     fn begin(&mut self, cx: &mut Context<Self>) {
+        if self.remote_owns(cx) {
+            self.active.clear_pending_handoff();
+            if self.active.current().is_some() {
+                self.forget();
+            }
+            return;
+        }
         // a station's song is only what its note says, so no service hears of it, and the song
         // it took over from stops showing as playing
         if self.playback.read(cx).listen_mode().live() {
-            if self.current.is_some() {
+            self.active.clear_pending_handoff();
+            if self.active.current().is_some() {
                 self.end(cx);
             }
             return;
@@ -686,9 +999,13 @@ impl Scrobbling {
         let Some(track) = self.playback.read(cx).track().cloned() else {
             return;
         };
-        let resumed = track.id.is_some() && self.current == track.id;
+        let Some(identity) = self.current_identity(&track, cx) else {
+            return;
+        };
+        let resumed = self.active.matches(&identity);
+        let mut applied_handoff = false;
         if !resumed {
-            if self.current.is_some() {
+            if self.active.current().is_some() {
                 self.stream(Cause::Skipped, cx);
             }
             let playback = self.playback.read(cx);
@@ -696,32 +1013,60 @@ impl Scrobbling {
             self.shuffle = playback.shown_shuffle(cx);
             self.began = self.left;
             self.length = track.duration;
-            self.current = track.id.clone();
-            self.started = SystemTime::now();
-            self.listened = Duration::ZERO;
-            self.since = None;
+            let is_subsonic = playback
+                .effective_provider_slug(cx)
+                .map(music::credentials::kind)
+                .is_some_and(|kind| kind == crate::source_priority::SUBSONIC_SLUG);
+            let now_instant = Instant::now();
+            let now_wall = SystemTime::now();
+            let (_, applied) =
+                self.active
+                    .begin_with_handoff(identity, track.duration, now_instant, now_wall);
+            self.started = applied.as_ref().map_or(now_wall, |a| a.started);
             self.heard = Heard::default();
-            self.reported = false;
-            for row in &mut self.rows {
-                row.sent = false;
+            if let Some(applied) = applied {
+                applied_handoff = true;
+                if is_subsonic && applied.credited.contains("navidrome") {
+                    self.active.reported = true;
+                }
+                for row in &mut self.rows {
+                    row.sent = applied.credited.contains(row.id());
+                }
+            } else {
+                for row in &mut self.rows {
+                    row.sent = false;
+                }
             }
         }
+        let source_override = self
+            .playback
+            .read(cx)
+            .active_override()
+            .is_some_and(|ov| ov.kind == crate::source_priority::SUBSONIC_SLUG);
         self.play = played(
             &track,
             self.started,
-            streamed_from(&track, self.session.read(cx)),
+            (!source_override)
+                .then(|| streamed_from(&track, self.session.read(cx)))
+                .flatten(),
         );
         self.position = self.playback.read(cx).position();
+        self.was_muted = self.current_mute_mask(cx);
         self.listening(true);
         self.report(Report::Playing, cx);
         self.show(cx);
+        if applied_handoff {
+            self.submit_earned(cx);
+        }
     }
 
     /// Tells every live service that the current play is playing from the last position heard.
     /// A service that should not hear it takes back whatever it still shows.
     fn show(&mut self, cx: &App) {
-        let muted = self.muted(cx);
-        for row in &mut self.rows {
+        let remote = self.remote_owns(cx);
+        let mask = self.current_mute_mask(cx);
+        for (index, row) in self.rows.iter_mut().enumerate() {
+            let muted = remote || mask.get(index).copied().unwrap_or(false);
             match (&self.play, muted || !row.live()) {
                 (Some(play), false) => {
                     row.tell(Now::Playing(Box::new(play.clone()), self.position))
@@ -735,9 +1080,18 @@ impl Scrobbling {
     /// pause takes the status back from the services, and a seek moves it to the new position.
     /// A track restored paused at launch was never reported, so it stays quiet until it plays.
     fn moved(&mut self, cx: &mut Context<Self>) {
+        if self.remote_owns(cx) {
+            if self.active.current().is_some() {
+                self.forget();
+            }
+            return;
+        }
         let playback = self.playback.read(cx);
-        let id = playback.track().and_then(|track| track.id.as_ref());
-        if self.current.is_none() || id != self.current.as_ref() {
+        let matches = playback
+            .track()
+            .and_then(|track| self.current_identity(track, cx))
+            .is_some_and(|identity| self.active.matches(&identity));
+        if !matches {
             return;
         }
         let playing = *playback.state() == PlaybackState::Playing;
@@ -759,7 +1113,11 @@ impl Scrobbling {
     /// already reset its position by the time the end arrives, and takes the status back from
     /// the services. The next track, if one follows, shows its own a moment later.
     fn end(&mut self, cx: &mut Context<Self>) {
-        if self.current.is_some() {
+        if self.remote_owns(cx) {
+            self.forget();
+            return;
+        }
+        if self.active.current().is_some() {
             self.stream(Cause::Listener, cx);
         }
         self.report(Report::Stopped, cx);
@@ -770,11 +1128,9 @@ impl Scrobbling {
     /// services.
     fn forget(&mut self) {
         self.play = None;
-        self.current = None;
+        self.active.clear();
         self.heard = Heard::default();
-        self.reported = false;
-        self.listened = Duration::ZERO;
-        self.since = None;
+        self.was_muted.clear();
         for row in &mut self.rows {
             row.sent = false;
             row.hide();
@@ -785,14 +1141,7 @@ impl Scrobbling {
     /// position heard.
     fn listening(&mut self, playing: bool) {
         self.heard.follow(playing, self.position, SystemTime::now());
-        match (playing, self.since) {
-            (true, None) => self.since = Some(Instant::now()),
-            (false, Some(since)) => {
-                self.listened += since.elapsed();
-                self.since = None;
-            }
-            _ => {}
-        }
+        self.active.follow(playing, Instant::now());
     }
 
     /// Hands the provider the current play as one finished stream. A play left within
@@ -826,14 +1175,14 @@ impl Scrobbling {
 
     /// How long the current play has actually played, the running stretch included.
     fn time_listened(&self) -> Duration {
-        self.listened + self.since.map_or(Duration::ZERO, |since| since.elapsed())
+        self.active.elapsed(Instant::now())
     }
 
     /// Takes back every status still shown and hands the provider the play cut short, for the
     /// app to wait on as it quits. The wait is short, so a slow service keeps the track until its
     /// status runs out by itself.
     fn quit(&mut self, cx: &App) -> impl Future<Output = ()> + use<> {
-        let streamed = match self.current.is_some() {
+        let streamed = match self.active.current().is_some() && !self.remote_owns(cx) {
             true => self.stream(Cause::Listener, cx),
             false => None,
         };
@@ -864,11 +1213,21 @@ impl Scrobbling {
     /// Repeats the position to the provider every [`BEAT`] while the track plays, and submits
     /// the play to every service that has not had it yet, once it has played long enough.
     fn tick(&mut self, cx: &mut Context<Self>) {
-        if self.play.is_none() && self.current.is_none() {
+        if self.remote_owns(cx) {
+            self.active.clear_pending_handoff();
+            if self.active.current().is_some() {
+                self.forget();
+            }
+            return;
+        }
+        if self.play.is_none() && self.active.current().is_none() {
             return;
         }
         let playback = self.playback.read(cx);
-        let current = playback.track().and_then(|track| track.id.as_ref()) == self.current.as_ref();
+        let current = playback
+            .track()
+            .and_then(|track| self.current_identity(track, cx))
+            .is_some_and(|identity| self.active.matches(&identity));
         let playing = current && *playback.state() == PlaybackState::Playing;
         if current {
             self.position = playback.position();
@@ -877,19 +1236,31 @@ impl Scrobbling {
         if playing && self.told.elapsed() >= BEAT {
             self.report(Report::Progress, cx);
         }
+        if !playing {
+            return;
+        }
+        self.submit_earned(cx);
+    }
+
+    /// Submits the active play to its provider and any eligible uncredited services once the
+    /// listen threshold has been met, notifying observers (such as BitChord Connect) whenever
+    /// credited state changes.
+    fn submit_earned(&mut self, cx: &mut Context<Self>) {
         let played = self.time_listened();
         let threshold = self.settings.read(cx).scrobble_threshold();
         let Some(play) = self.play.as_ref() else {
             return;
         };
-        if !playing || !play.earned(played, threshold) {
+        if !play.earned(played, threshold) {
             return;
         }
 
-        if !self.reported
+        let mut credited_changed = false;
+        if !self.active.reported
             && let Some((client, id)) = self.provider(cx)
         {
-            self.reported = true;
+            self.active.reported = true;
+            credited_changed = true;
             let at = play.at;
             self.io.spawn(async move {
                 if let Err(error) = client.played(&id, at).await {
@@ -898,29 +1269,35 @@ impl Scrobbling {
             });
         }
 
-        let muted = self.muted(cx);
-        for row in &mut self.rows {
+        let mask = self.current_mute_mask(cx);
+        for (index, row) in self.rows.iter_mut().enumerate() {
+            let muted = mask.get(index).copied().unwrap_or(false);
             if muted || row.sent || !row.live() || !row.service.earned(play, played, threshold) {
                 continue;
             }
             row.sent = true;
+            credited_changed = true;
             if let Some(lines) = &row.lines {
                 lines.submit.play(row.account.clone(), play.clone());
             }
         }
+        if credited_changed {
+            cx.notify();
+        }
     }
 
-    /// Whether the current track came from the active provider and the user asked to keep that
-    /// provider's plays out of the linked services, usually because it scrobbles them on its own.
-    /// Local files always go through, and the provider itself still hears the play.
-    fn muted(&self, cx: &App) -> bool {
-        let Some(id) = self.current.as_ref() else {
-            return false;
-        };
-        let Some(provider) = self.session.read(cx).provider_slug() else {
-            return false;
-        };
-        !id.is_local() && !self.settings.read(cx).scrobbles(provider)
+    /// Whether the current track came from a provider whose plays the user asked to keep out of
+    /// `service` (via either the legacy mute-all switch or per-service opt-out). Checks the actual
+    /// playing override provider (for example Navidrome or Apple Music) when playback substituted
+    /// a higher-priority source. Local files always go through, and the provider itself still
+    /// hears the play.
+    fn service_muted(&self, service: &str, cx: &App) -> bool {
+        let provider_scrobbles = self
+            .playback
+            .read(cx)
+            .effective_provider_slug(cx)
+            .map(|provider| self.settings.read(cx).scrobbles_service(provider, service));
+        direct_scrobble_muted(self.active.current(), provider_scrobbles)
     }
 
     /// Sends the provider the current track's state at the last position heard.
@@ -937,15 +1314,17 @@ impl Scrobbling {
 
     /// The client that serves the current track, and the track's id on it. Local files go to
     /// the local client, which keeps no record and ignores the report. A radio station belongs
-    /// to no provider, so none hears of it.
+    /// to no provider, so none hears of it. When playback substituted a higher-priority override
+    /// provider (such as Navidrome or Apple Music), reports reach that provider instead.
     fn provider(&self, cx: &App) -> Option<(Arc<dyn MusicApi>, String)> {
-        let id = self.current.as_ref().filter(|id| !id.is_station())?;
-        let session = self.session.read(cx);
-        let client = match id.is_local() {
-            true => session.local_client(),
-            false => session.client(),
-        }?;
-        Some((client, id.to_string()))
+        let id = self.active.current().filter(|id| !id.is_station())?;
+        if id.is_local() {
+            return Some((self.session.read(cx).local_client()?, id.to_string()));
+        }
+        if let Some(override_provider) = self.playback.read(cx).effective_streaming_provider() {
+            return Some(override_provider);
+        }
+        Some((self.session.read(cx).client()?, id.to_string()))
     }
 }
 
@@ -1450,6 +1829,427 @@ mod tests {
         assert!(matches!(
             started.recv_timeout(SETTLE),
             Err(RecvTimeoutError::Timeout)
+        ));
+    }
+
+    fn identity(id: &str, uid: Option<&str>, starts: u64) -> PlayIdentity {
+        PlayIdentity {
+            track: TrackId::Provider(id.into()),
+            queue_uid: uid.map(str::to_owned),
+            starts,
+        }
+    }
+
+    fn elsewhere(ours: bool) -> crate::Elsewhere {
+        crate::Elsewhere {
+            device: music::connect::Device {
+                id: "peer-1".into(),
+                name: "Aria".into(),
+                kind: music::connect::DeviceKind::Phone,
+                volume: 1.0,
+            },
+            state: Arc::new(music::connect::Snapshot::default()),
+            ours,
+        }
+    }
+
+    #[test]
+    fn remote_owner_suppresses_local_scrobbling_and_clears_stale_session() {
+        assert!(!is_remote_owner(None));
+        assert!(is_remote_owner(Some(&elsewhere(false))));
+        assert!(!is_remote_owner(Some(&elsewhere(true))));
+
+        let t0 = Instant::now();
+        let w0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut session = PlaySession::default();
+        assert!(
+            !session
+                .begin_with_handoff(
+                    identity("song-1", Some("q-1"), 1),
+                    Duration::from_secs(240),
+                    t0,
+                    w0
+                )
+                .0
+        );
+        session.follow(true, t0);
+        // Played 90s locally before handing off to paired phone.
+        assert_eq!(
+            session.elapsed(t0 + Duration::from_secs(90)),
+            Duration::from_secs(90)
+        );
+
+        // Handoff to remote clears accumulated elapsed time and identity so returning later
+        // cannot combine pre-transfer elapsed time with post-transfer remainder.
+        session.clear();
+        assert!(session.current().is_none());
+        assert_eq!(
+            session.elapsed(t0 + Duration::from_secs(200)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn pause_resume_and_seek_rebuffer_keep_same_play_without_crediting_skipped_time() {
+        let t0 = Instant::now();
+        let w0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let id = identity("song-1", Some("q-1"), 3);
+        let mut session = PlaySession::default();
+        assert!(
+            !session
+                .begin_with_handoff(id.clone(), Duration::from_secs(240), t0, w0)
+                .0
+        );
+        session.follow(true, t0);
+        // Pause after 40s.
+        session.follow(false, t0 + Duration::from_secs(40));
+        // Resume 5 minutes later (same track, queue_uid, starts) -> same play, paused gap ignored.
+        assert!(
+            session
+                .begin_with_handoff(
+                    id.clone(),
+                    Duration::from_secs(240),
+                    t0 + Duration::from_secs(340),
+                    w0
+                )
+                .0
+        );
+        session.follow(true, t0 + Duration::from_secs(340));
+        // Rebuffer after seek (Loading -> Playing) emits StartedPlayback with identical identity.
+        assert!(
+            session
+                .begin_with_handoff(
+                    id,
+                    Duration::from_secs(240),
+                    t0 + Duration::from_secs(360),
+                    w0
+                )
+                .0
+        );
+        session.follow(true, t0 + Duration::from_secs(360));
+        assert_eq!(
+            session.elapsed(t0 + Duration::from_secs(360)),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn legitimate_repeat_listens_start_a_new_play_instance() {
+        let t0 = Instant::now();
+        let w0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut session = PlaySession::default();
+        assert!(
+            !session
+                .begin_with_handoff(
+                    identity("song-1", Some("q-1"), 1),
+                    Duration::from_secs(240),
+                    t0,
+                    w0
+                )
+                .0
+        );
+        session.follow(true, t0);
+        session.follow(false, t0 + Duration::from_secs(120));
+        session.reported = true;
+
+        // Second occurrence of the same song in the queue (different queue_uid).
+        assert!(
+            !session
+                .begin_with_handoff(
+                    identity("song-1", Some("q-2"), 1),
+                    Duration::from_secs(240),
+                    t0 + Duration::from_secs(125),
+                    w0
+                )
+                .0
+        );
+        assert!(!session.reported);
+        assert_eq!(
+            session.elapsed(t0 + Duration::from_secs(125)),
+            Duration::ZERO
+        );
+
+        // Re-selecting the same track from the UI increments `starts`.
+        session.reported = true;
+        assert!(
+            !session
+                .begin_with_handoff(
+                    identity("song-1", Some("q-2"), 2),
+                    Duration::from_secs(240),
+                    t0 + Duration::from_secs(130),
+                    w0
+                )
+                .0
+        );
+        assert!(!session.reported);
+
+        // Repeat-one calls `clear()` on EndedPlayback, then starts the same track again.
+        session.reported = true;
+        session.clear();
+        assert!(
+            !session
+                .begin_with_handoff(
+                    identity("song-1", Some("q-2"), 2),
+                    Duration::from_secs(240),
+                    t0 + Duration::from_secs(135),
+                    w0
+                )
+                .0
+        );
+        assert!(!session.reported);
+    }
+
+    #[test]
+    fn split_play_35_plus_35_handoff_earns_once_with_original_start_time() {
+        let t0 = Instant::now();
+        let orig_wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let later_wall = orig_wall + Duration::from_secs(90);
+        let duration = Duration::from_secs(240); // 50% = 120s; 35% = 84s
+
+        let mut session = PlaySession::default();
+        session.stage_handoff(
+            TrackId::Provider("song-1".into()),
+            ScrobbleHandoff {
+                listened_ms: 84_000,
+                started_at_ms: 1_700_000_000_000,
+                credited: vec![],
+            },
+            t0,
+        );
+        let (resumed, applied) = session.begin_with_handoff(
+            identity("song-1", Some("q-1"), 1),
+            duration,
+            t0 + Duration::from_secs(1),
+            later_wall,
+        );
+        assert!(!resumed);
+        let applied = applied.expect("matching handoff should apply");
+        assert_eq!(applied.listened, Duration::from_secs(84));
+        assert_eq!(applied.started, orig_wall);
+        assert!(applied.credited.is_empty());
+
+        session.follow(true, t0 + Duration::from_secs(1));
+        // After 35% more locally (84s), total is 168s >= 120s threshold.
+        let total = session.elapsed(t0 + Duration::from_secs(85));
+        assert_eq!(total, Duration::from_secs(168));
+        let play = Play {
+            artist: "Artist".into(),
+            title: "Song".into(),
+            album: None,
+            duration,
+            at: applied.started,
+            isrc: None,
+            artists: vec![],
+            track_number: None,
+            disc_number: None,
+            source: None,
+        };
+        assert!(play.earned(total, scrobble::Threshold::default()));
+
+        // Genuine repeat listen afterwards does NOT re-import the consumed handoff.
+        session.clear();
+        let (resumed2, applied2) = session.begin_with_handoff(
+            identity("song-1", Some("q-1"), 1),
+            duration,
+            t0 + Duration::from_secs(200),
+            later_wall + Duration::from_secs(200),
+        );
+        assert!(!resumed2);
+        assert!(applied2.is_none());
+        assert_eq!(
+            session.elapsed(t0 + Duration::from_secs(200)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn long_track_handoff_preserves_per_service_credits_and_allows_uncredited_services() {
+        let t0 = Instant::now();
+        let orig_wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let duration = Duration::from_secs(600); // 10 min track, 4 min cap = 240s
+
+        let mut session = PlaySession::default();
+        // Sender played 250s (>= 240s) with Last.fm + Navidrome enabled, but NOT ListenBrainz.
+        session.stage_handoff(
+            TrackId::Provider("long-1".into()),
+            ScrobbleHandoff {
+                listened_ms: 250_000,
+                started_at_ms: 1_700_000_000_000,
+                credited: vec!["lastfm".into(), "navidrome".into()],
+            },
+            t0,
+        );
+        let (_, applied) = session.begin_with_handoff(
+            identity("long-1", Some("q-1"), 1),
+            duration,
+            t0 + Duration::from_secs(1),
+            orig_wall + Duration::from_secs(250),
+        );
+        let applied = applied.expect("handoff applies");
+        assert!(applied.credited.contains("lastfm"));
+        assert!(applied.credited.contains("navidrome"));
+        assert!(!applied.credited.contains("listenbrainz"));
+        assert_eq!(applied.listened, Duration::from_secs(250));
+
+        // Exporting handoff carries no account tokens/usernames, only canonical slugs.
+        let exported = session
+            .export_handoff(
+                t0 + Duration::from_secs(1),
+                applied.started,
+                ["listenbrainz".to_owned()],
+            )
+            .expect("export");
+        assert_eq!(exported.listened_ms, 250_000);
+        assert_eq!(exported.started_at_ms, 1_700_000_000_000);
+        assert_eq!(
+            exported.credited,
+            vec!["lastfm", "listenbrainz", "navidrome"]
+        );
+    }
+
+    #[test]
+    fn stale_or_mismatched_handoff_is_rejected_and_cleared() {
+        let t0 = Instant::now();
+        let w0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut session = PlaySession::default();
+
+        // Expired past HANDOFF_TTL.
+        session.stage_handoff(
+            TrackId::Provider("song-1".into()),
+            ScrobbleHandoff {
+                listened_ms: 90_000,
+                started_at_ms: 1_700_000_000_000,
+                credited: vec!["lastfm".into()],
+            },
+            t0,
+        );
+        let (_, expired) = session.begin_with_handoff(
+            identity("song-1", Some("q-1"), 1),
+            Duration::from_secs(240),
+            t0 + HANDOFF_TTL + Duration::from_secs(1),
+            w0,
+        );
+        assert!(expired.is_none());
+        assert_eq!(
+            session.elapsed(t0 + HANDOFF_TTL + Duration::from_secs(1)),
+            Duration::ZERO
+        );
+
+        // Mismatched track clears the pending handoff so it cannot leak to a later play of song-1.
+        session.stage_handoff(
+            TrackId::Provider("song-1".into()),
+            ScrobbleHandoff {
+                listened_ms: 90_000,
+                started_at_ms: 1_700_000_000_000,
+                credited: vec!["lastfm".into()],
+            },
+            t0,
+        );
+        let (_, wrong) = session.begin_with_handoff(
+            identity("song-other", Some("q-2"), 2),
+            Duration::from_secs(240),
+            t0 + Duration::from_secs(1),
+            w0,
+        );
+        assert!(wrong.is_none());
+
+        let (_, leaked) = session.begin_with_handoff(
+            identity("song-1", Some("q-3"), 3),
+            Duration::from_secs(240),
+            t0 + Duration::from_secs(2),
+            w0,
+        );
+        assert!(leaked.is_none());
+    }
+
+    #[test]
+    fn provider_mute_skips_direct_scrobble_for_streaming_tracks_but_keeps_local_files() {
+        let subsonic_track = TrackId::Provider("nav-42".into());
+        let local_track = TrackId::Local("file:///music/track.flac".into());
+
+        assert!(direct_scrobble_muted(Some(&subsonic_track), Some(false)));
+        assert!(!direct_scrobble_muted(Some(&subsonic_track), Some(true)));
+        assert!(!direct_scrobble_muted(Some(&subsonic_track), None));
+        assert!(!direct_scrobble_muted(Some(&local_track), Some(false)));
+        assert!(!direct_scrobble_muted(None, Some(false)));
+    }
+
+    #[test]
+    fn duplicate_callbacks_and_arbitrary_seek_do_not_reimport_or_double_count_handoff() {
+        let t0 = Instant::now();
+        let orig_wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let duration = Duration::from_secs(240);
+
+        let mut session = PlaySession::default();
+        session.stage_handoff(
+            TrackId::Provider("song-1".into()),
+            ScrobbleHandoff {
+                listened_ms: 80_000,
+                started_at_ms: 1_700_000_000_000,
+                credited: vec!["lastfm".into()],
+            },
+            t0,
+        );
+        let (resumed, applied) = session.begin_with_handoff(
+            identity("song-1", Some("q-1"), 1),
+            duration,
+            t0,
+            orig_wall + Duration::from_secs(80),
+        );
+        assert!(!resumed);
+        assert!(applied.is_some());
+        session.follow(true, t0);
+
+        // Duplicate follow(true) and duplicate begin_with_handoff for same PlayIdentity are no-ops.
+        session.follow(true, t0 + Duration::from_secs(10));
+        let (resumed_dup, applied_dup) = session.begin_with_handoff(
+            identity("song-1", Some("q-1"), 1),
+            duration,
+            t0 + Duration::from_secs(10),
+            orig_wall + Duration::from_secs(90),
+        );
+        assert!(resumed_dup);
+        assert!(applied_dup.is_none());
+
+        // Simulated seek + rebuffer pause/resume adds zero playhead jump time.
+        session.follow(false, t0 + Duration::from_secs(10));
+        session.follow(true, t0 + Duration::from_secs(15));
+        assert_eq!(
+            session.elapsed(t0 + Duration::from_secs(25)),
+            Duration::from_secs(100) // 80s handoff + 10s + 10s, NOT 105s or 180s
+        );
+    }
+
+    #[test]
+    fn provider_mute_follows_matched_navidrome_override_per_service() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.toml");
+        std::fs::write(
+            &path,
+            "[scrobbling]\nskip_provider_services = ['subsonic:lastfm']\n",
+        )
+        .unwrap();
+        let settings =
+            AppSettings::load_for_test(path, Database::at(root.path().join("state.sqlite")));
+
+        // Effective provider slug is "subsonic" when a YouTube track is substituted by a
+        // matched Navidrome override, and "youtube" when falling back to YouTube.
+        let yt_track = TrackId::Provider("dQw4w9WgXcQ".into());
+        assert!(direct_scrobble_muted(
+            Some(&yt_track),
+            Some(settings.scrobbles_service("subsonic", "lastfm"))
+        ));
+        assert!(!direct_scrobble_muted(
+            Some(&yt_track),
+            Some(settings.scrobbles_service("subsonic", "listenbrainz"))
+        ));
+        assert!(!direct_scrobble_muted(
+            Some(&yt_track),
+            Some(settings.scrobbles_service("youtube", "lastfm"))
+        ));
+        assert!(!direct_scrobble_muted(
+            Some(&yt_track),
+            Some(settings.scrobbles_service("youtube", "listenbrainz"))
         ));
     }
 }

@@ -14,16 +14,21 @@ pub const QUEUE_BEHIND: usize = 20;
 
 /// Prefix for portable Navidrome track identifiers.
 pub const NAVIDROME_PREFIX: &str = "navidrome:";
+/// Prefix for portable Apple Music catalog track identifiers.
+pub const APPLE_PREFIX: &str = "apple:";
 
-/// Returns true for 11-char `[A-Za-z0-9_-]` YouTube video IDs and `navidrome:<non-empty-id>`.
-pub fn is_portable_id(id: &str) -> bool {
-    if parse_navidrome_id(id).is_some() {
-        return true;
-    }
+/// Returns true for 11-char `[A-Za-z0-9_-]` YouTube video IDs.
+pub fn is_youtube_id(id: &str) -> bool {
     id.len() == 11
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Returns true for 11-char `[A-Za-z0-9_-]` YouTube video IDs, `navidrome:<non-empty-id>`,
+/// and `apple:<digits>` Apple Music catalog IDs.
+pub fn is_portable_id(id: &str) -> bool {
+    parse_navidrome_id(id).is_some() || parse_apple_id(id).is_some() || is_youtube_id(id)
 }
 
 /// Extracts the Navidrome song ID from a `navidrome:<id>` identifier.
@@ -35,6 +40,19 @@ pub fn parse_navidrome_id(id: &str) -> Option<&str> {
 /// Formats a Navidrome song ID as a portable Connect track ID.
 pub fn navidrome_track_id(song_id: &str) -> String {
     format!("{NAVIDROME_PREFIX}{song_id}")
+}
+
+/// Extracts the numeric Apple Music catalog track ID from an `apple:<digits>` identifier.
+pub fn parse_apple_id(id: &str) -> Option<&str> {
+    id.strip_prefix(APPLE_PREFIX)
+        .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Formats a numeric Apple Music catalog track ID as a portable Connect track ID (`apple:<digits>`).
+/// Returns `None` for empty or non-numeric IDs (such as personal library IDs `i.*`).
+pub fn apple_track_id(catalog_id: &str) -> Option<String> {
+    (!catalog_id.is_empty() && catalog_id.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("{APPLE_PREFIX}{catalog_id}"))
 }
 
 /// Returns the Connect protocol platform string for this build target.
@@ -189,6 +207,24 @@ pub struct ConnectTrack {
     pub video: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_youtube_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
+}
+
+/// Optional cross-device scrobble handoff state carried on `Load` and `State`.
+///
+/// Contains only actual listened time, original listen wall-clock start, and canonical service
+/// slugs already credited for this play (e.g. `"lastfm"`, `"listenbrainz"`, `"resonance"`,
+/// `"navidrome"`). Never carries account identifiers, usernames, keys, or tokens.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrobbleHandoff {
+    #[serde(default)]
+    pub listened_ms: i64,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credited: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -214,6 +250,8 @@ pub struct State {
     pub shuffle: bool,
     #[serde(default = "default_one_f32")]
     pub rate: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrobble: Option<ScrobbleHandoff>,
 }
 
 impl Default for State {
@@ -230,6 +268,7 @@ impl Default for State {
             repeat: default_repeat(),
             shuffle: false,
             rate: 1.0,
+            scrobble: None,
         }
     }
 }
@@ -255,6 +294,8 @@ pub struct Load {
     pub repeat: String,
     #[serde(default)]
     pub shuffle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrobble: Option<ScrobbleHandoff>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -394,23 +435,76 @@ mod tests {
 
     #[test]
     fn portable_id_validation() {
+        assert!(is_youtube_id("dQw4w9WgXcQ"));
+        assert!(is_youtube_id("abc_123-XYZ"));
+        assert!(!is_youtube_id("navidrome:42"));
+        assert!(!is_youtube_id("apple:12345"));
+
         assert!(is_portable_id("dQw4w9WgXcQ"));
         assert!(is_portable_id("abc_123-XYZ"));
         assert!(is_portable_id("navidrome:42"));
         assert!(is_portable_id("navidrome:song-abc_99"));
+        assert!(is_portable_id("apple:1440857781"));
+        assert!(is_portable_id("apple:1"));
         assert_eq!(parse_navidrome_id("navidrome:42"), Some("42"));
         assert_eq!(parse_navidrome_id("navidrome:"), None);
         assert_eq!(parse_navidrome_id("dQw4w9WgXcQ"), None);
         assert_eq!(navidrome_track_id("song1"), "navidrome:song1");
 
+        assert_eq!(parse_apple_id("apple:1440857781"), Some("1440857781"));
+        assert_eq!(parse_apple_id("apple:"), None);
+        assert_eq!(parse_apple_id("apple:i.abc123"), None);
+        assert_eq!(parse_apple_id("apple:123abc"), None);
+        assert_eq!(parse_apple_id("apple: 123"), None);
+        assert_eq!(parse_apple_id("dQw4w9WgXcQ"), None);
+        assert_eq!(
+            apple_track_id("1440857781").as_deref(),
+            Some("apple:1440857781")
+        );
+        assert_eq!(apple_track_id(""), None);
+        assert_eq!(apple_track_id("i.abc123"), None);
+
         assert!(!is_portable_id("navidrome:"));
         assert!(!is_portable_id("navidrome:  "));
+        assert!(!is_portable_id("apple:"));
+        assert!(!is_portable_id("apple:i.abc123"));
+        assert!(!is_portable_id("apple:123abc"));
         assert!(!is_portable_id("local:/music/song.flac"));
         assert!(!is_portable_id("src:spotify:123"));
         assert!(!is_portable_id("too_short"));
         assert!(!is_portable_id("way_too_long_id"));
         assert!(!is_portable_id("bad!char?id"));
         assert!(!is_portable_id(""));
+    }
+
+    #[test]
+    fn connect_track_isrc_is_optional_and_backward_compatible() {
+        let legacy_json = r#"{"id":"dQw4w9WgXcQ","title":"Track","artist":"Artist"}"#;
+        let legacy: ConnectTrack = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.isrc, None);
+        assert_eq!(legacy.fallback_youtube_id, None);
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("isrc"));
+
+        let with_isrc = ConnectTrack {
+            id: "apple:1440857781".into(),
+            title: "Never Gonna Give You Up".into(),
+            artist: "Rick Astley".into(),
+            artist_id: None,
+            album: Some("Whenever You Need Somebody".into()),
+            album_id: None,
+            duration_ms: Some(213_000),
+            thumbnail: None,
+            explicit: false,
+            video: false,
+            fallback_youtube_id: Some("dQw4w9WgXcQ".into()),
+            isrc: Some("GBARL9300135".into()),
+        };
+        let encoded = serde_json::to_string(&with_isrc).unwrap();
+        assert!(encoded.contains(r#""id":"apple:1440857781""#));
+        assert!(encoded.contains(r#""fallbackYoutubeId":"dQw4w9WgXcQ""#));
+        assert!(encoded.contains(r#""isrc":"GBARL9300135""#));
+        let decoded: ConnectTrack = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, with_isrc);
     }
 
     #[test]
@@ -433,6 +527,7 @@ mod tests {
             explicit: false,
             video: false,
             fallback_youtube_id: Some("abc_123-XYZ".into()),
+            isrc: Some("GBARL9300135".into()),
         };
 
         let messages = vec![
@@ -482,6 +577,11 @@ mod tests {
                 playing: true,
                 repeat: "off".into(),
                 shuffle: false,
+                scrobble: Some(ScrobbleHandoff {
+                    listened_ms: 84_000,
+                    started_at_ms: 1_700_000_000_000,
+                    credited: vec!["lastfm".into()],
+                }),
             }),
             ConnectMessage::Control(Control {
                 action: "seek".into(),
@@ -572,8 +672,41 @@ mod tests {
             ConnectMessage::State(State {
                 active: true,
                 playing: false,
+                scrobble: None,
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn scrobble_handoff_is_optional_and_backward_compatible() {
+        let legacy_load: ConnectMessage = serde_json::from_str(
+            r#"{"t":"load","tracks":[],"index":0,"positionMs":12000,"playing":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_load,
+            ConnectMessage::Load(Load { scrobble: None, .. })
+        ));
+        assert!(
+            !serde_json::to_string(&legacy_load)
+                .unwrap()
+                .contains("scrobble")
+        );
+
+        let state_with_scrobble = ConnectMessage::State(State {
+            active: true,
+            playing: true,
+            scrobble: Some(ScrobbleHandoff {
+                listened_ms: 72_000,
+                started_at_ms: 1_700_000_000_000,
+                credited: vec!["lastfm".into(), "navidrome".into()],
+            }),
+            ..State::default()
+        });
+        let encoded = serde_json::to_string(&state_with_scrobble).unwrap();
+        assert!(encoded.contains(r#""scrobble":{"listenedMs":72000,"startedAtMs":1700000000000,"credited":["lastfm","navidrome"]}"#));
+        let decoded: ConnectMessage = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, state_with_scrobble);
     }
 }

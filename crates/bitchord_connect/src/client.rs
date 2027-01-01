@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::{SinkExt, StreamExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -22,7 +22,7 @@ use crate::store::{ConnectStore, PairedPhone, parse_endpoint};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const PAIR_ACCEPT_TIMEOUT: Duration = Duration::from_secs(95);
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const RETRY_TICK: Duration = Duration::from_secs(10);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
@@ -135,6 +135,12 @@ pub struct ConnectHandle {
 }
 
 impl ConnectHandle {
+    /// Build a handle and its command stream for a custom transport.
+    pub fn channel() -> (Self, mpsc::UnboundedReceiver<ConnectCommand>) {
+        let (cmd_tx, rx) = mpsc::unbounded_channel();
+        (Self { cmd_tx }, rx)
+    }
+
     /// Loads the default store and spawns the Connect manager on the current Tokio runtime.
     pub fn spawn() -> Result<(Self, mpsc::UnboundedReceiver<ConnectEvent>)> {
         let store = ConnectStore::load()?;
@@ -143,10 +149,10 @@ impl ConnectHandle {
 
     /// Spawns the Connect manager with the provided store on the current Tokio runtime.
     pub fn spawn_with_store(store: ConnectStore) -> (Self, mpsc::UnboundedReceiver<ConnectEvent>) {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (handle, cmd_rx) = Self::channel();
         let (evt_tx, evt_rx) = mpsc::unbounded_channel();
         tokio::spawn(run_manager(store, cmd_rx, evt_tx));
-        (Self { cmd_tx }, evt_rx)
+        (handle, evt_rx)
     }
 
     /// Spawns the Connect manager on an explicit Tokio runtime handle (useful from non-async UI threads).
@@ -154,10 +160,10 @@ impl ConnectHandle {
         runtime: &tokio::runtime::Handle,
         store: ConnectStore,
     ) -> (Self, mpsc::UnboundedReceiver<ConnectEvent>) {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (handle, cmd_rx) = Self::channel();
         let (evt_tx, evt_rx) = mpsc::unbounded_channel();
         runtime.spawn(run_manager(store, cmd_rx, evt_tx));
-        (Self { cmd_tx }, evt_rx)
+        (handle, evt_rx)
     }
 
     pub fn send(&self, cmd: ConnectCommand) -> Result<()> {
@@ -261,6 +267,7 @@ struct ActiveSession {
 
 enum InternalMsg {
     SessionEstablished {
+        registered: oneshot::Sender<()>,
         session_id: u64,
         peer_id: String,
         peer_name: String,
@@ -317,7 +324,9 @@ impl ManagerState {
     }
 
     fn emit_phones(&self) {
-        self.emit(ConnectEvent::PairedPhonesChanged(self.store.phones().to_vec()));
+        self.emit(ConnectEvent::PairedPhonesChanged(
+            self.store.phones().to_vec(),
+        ));
     }
 
     fn is_endpoint_connected(&self, host: &str, port: u16) -> bool {
@@ -411,7 +420,9 @@ impl ManagerState {
             }
             Err(err) => {
                 handle.abort();
-                self.emit(ConnectEvent::Error(format!("Failed to encode QR code: {err}")));
+                self.emit(ConnectEvent::Error(format!(
+                    "Failed to encode QR code: {err}"
+                )));
             }
         }
     }
@@ -462,7 +473,9 @@ impl ManagerState {
             }
             ConnectCommand::Unpair(peer_id) => {
                 if let Err(err) = self.store.remove_phone(&peer_id) {
-                    self.emit(ConnectEvent::Error(format!("Failed to remove paired phone: {err}")));
+                    self.emit(ConnectEvent::Error(format!(
+                        "Failed to remove paired phone: {err}"
+                    )));
                 }
                 if let Some(session) = self.sessions.remove(&peer_id) {
                     session.abort.abort();
@@ -475,7 +488,9 @@ impl ManagerState {
             }
             ConnectCommand::Rename(name) => {
                 if let Err(err) = self.store.set_device_name(name) {
-                    self.emit(ConnectEvent::Error(format!("Failed to save device name: {err}")));
+                    self.emit(ConnectEvent::Error(format!(
+                        "Failed to save device name: {err}"
+                    )));
                     return true;
                 }
                 self.broadcast(&ConnectMessage::DeviceInfo(DeviceInfo {
@@ -526,6 +541,7 @@ impl ManagerState {
     fn handle_internal(&mut self, msg: InternalMsg) {
         match msg {
             InternalMsg::SessionEstablished {
+                registered,
                 session_id,
                 peer_id,
                 peer_name,
@@ -567,12 +583,17 @@ impl ManagerState {
                         manual_addr: manual_str.or(existing_manual),
                     };
                     if let Err(err) = self.store.upsert_phone(phone) {
-                        self.emit(ConnectEvent::Error(format!("Failed to save pairing key: {err}")));
+                        self.emit(ConnectEvent::Error(format!(
+                            "Failed to save pairing key: {err}"
+                        )));
                     }
                     self.emit_phones();
                 } else {
                     let mut changed = false;
-                    if let Err(err) = self.store.update_last_endpoint(&peer_id, host.clone(), port) {
+                    if let Err(err) = self
+                        .store
+                        .update_last_endpoint(&peer_id, host.clone(), port)
+                    {
                         log::warn!("BitChord Connect failed to update endpoint: {err}");
                     } else {
                         changed = true;
@@ -602,6 +623,7 @@ impl ManagerState {
                     host,
                     port,
                 });
+                let _ = registered.send(());
             }
             InternalMsg::SessionEnded {
                 session_id,
@@ -627,7 +649,10 @@ impl ManagerState {
                 if succeeded {
                     self.backoff.remove(&key);
                 } else {
-                    let attempts = self.backoff.get(&key).map_or(1, |(a, _)| a.saturating_add(1));
+                    let attempts = self
+                        .backoff
+                        .get(&key)
+                        .map_or(1, |(a, _)| a.saturating_add(1));
                     let secs = (RETRY_TICK.as_secs() * (1u64 << attempts.saturating_sub(1).min(3)))
                         .min(MAX_BACKOFF.as_secs());
                     self.backoff
@@ -735,32 +760,28 @@ async fn run_dial(
     let port = params.port;
     let url = format_ws_url(&host, port);
 
-    let ws_stream = match tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async(&url),
-    )
-    .await
-    {
-        Ok(Ok((ws, _))) => ws,
-        Ok(Err(err)) => {
-            log::debug!("BitChord Connect dial {url} failed: {err}");
-            let _ = internal_tx.send(InternalMsg::DialFinished {
-                host,
-                port,
-                succeeded: false,
-            });
-            return;
-        }
-        Err(_) => {
-            log::debug!("BitChord Connect dial {url} timed out");
-            let _ = internal_tx.send(InternalMsg::DialFinished {
-                host,
-                port,
-                succeeded: false,
-            });
-            return;
-        }
-    };
+    let ws_stream =
+        match tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(&url)).await {
+            Ok(Ok((ws, _))) => ws,
+            Ok(Err(err)) => {
+                log::debug!("BitChord Connect dial {url} failed: {err}");
+                let _ = internal_tx.send(InternalMsg::DialFinished {
+                    host,
+                    port,
+                    succeeded: false,
+                });
+                return;
+            }
+            Err(_) => {
+                log::debug!("BitChord Connect dial {url} timed out");
+                let _ = internal_tx.send(InternalMsg::DialFinished {
+                    host,
+                    port,
+                    succeeded: false,
+                });
+                return;
+            }
+        };
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let handshake_res = perform_handshake(&mut ws_tx, &mut ws_rx, &params, &evt_tx).await;
@@ -796,7 +817,13 @@ async fn run_dial(
     let session_internal = internal_tx.clone();
     let session_peer_id = peer_id.clone();
 
+    // The phone sends state immediately after Ready. Register the peer before
+    // delivering it, even if the reader runs first on another worker.
+    let (registered, ready) = oneshot::channel();
     let session_handle = tokio::spawn(async move {
+        if ready.await.is_err() {
+            return;
+        }
         let reason = run_session(
             ws_tx,
             ws_rx,
@@ -815,6 +842,7 @@ async fn run_dial(
     });
 
     let _ = internal_tx.send(InternalMsg::SessionEstablished {
+        registered,
         session_id,
         peer_id,
         peer_name,
@@ -1011,6 +1039,7 @@ where
     R: futures::Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
         + Unpin,
 {
+    let mut last_report = Instant::now();
     let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     keepalive.tick().await;
@@ -1037,6 +1066,7 @@ where
                             log::debug!("BitChord Connect ignoring unreadable frame from {peer_id}");
                             continue;
                         };
+                        last_report = Instant::now();
                         if let ConnectMessage::Ping(Ping { at }) = msg {
                             let _ = send_sealed_message(
                                 &mut ws_tx,
@@ -1062,6 +1092,9 @@ where
                 }
             }
             _ = keepalive.tick() => {
+                if last_report.elapsed() >= KEEPALIVE_INTERVAL * 2 {
+                    return "phone stopped responding".into();
+                }
                 let ping = ConnectMessage::Ping(Ping { at: unix_millis() });
                 if let Err(err) = send_sealed_message(&mut ws_tx, &mut channel, &ping).await {
                     return format!("keepalive failed: {err}");
@@ -1230,9 +1263,7 @@ where
                     bail!(
                         "peer rejected connection ({}){}",
                         err.code,
-                        err.message
-                            .map(|m| format!(": {m}"))
-                            .unwrap_or_default()
+                        err.message.map(|m| format!(": {m}")).unwrap_or_default()
                     );
                 }
                 bail!("unexpected plaintext frame waiting for ready: {msg:?}");
@@ -1386,7 +1417,10 @@ mod tests {
                 })
                 .await
         );
-        assert_eq!(rx_a.try_recv().expect("peer-a load"), ConnectMessage::Load(load.clone()));
+        assert_eq!(
+            rx_a.try_recv().expect("peer-a load"),
+            ConnectMessage::Load(load.clone())
+        );
         assert!(rx_b.try_recv().is_err());
 
         assert!(

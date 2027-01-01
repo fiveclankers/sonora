@@ -256,7 +256,11 @@ pub fn parse_endpoint(raw: &str) -> Result<(String, u16)> {
         .strip_prefix("ws://")
         .or_else(|| trimmed.strip_prefix("wss://"))
         .unwrap_or(trimmed);
-    let authority = without_scheme.split('/').next().unwrap_or(without_scheme).trim();
+    let authority = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or(without_scheme)
+        .trim();
     if authority.is_empty() {
         bail!("endpoint host is empty");
     }

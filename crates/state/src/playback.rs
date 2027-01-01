@@ -841,7 +841,7 @@ impl Playback {
         else {
             return false;
         };
-        let shuffled = self.queue.read(cx).shuffle();
+        let shuffled = self.shown_shuffle(cx);
         let mut upcoming: Vec<_> = tracks
             .iter()
             .enumerate()
@@ -1387,6 +1387,12 @@ impl Playback {
     /// place there, so they stay behind with a toast saying so.
     fn queue_elsewhere(&self, tracks: &[Track], cx: &mut Context<Self>) -> Option<bool> {
         let (devices, steered) = self.steering(cx)?;
+        if let Some(complete) = devices.read(cx).enqueue_phone(tracks, cx) {
+            if !complete {
+                Toasts::show(Outcome::Warning, "toast-bitchord-no-portable-track", cx);
+            }
+            return Some(complete);
+        }
         let mut kept = false;
         for track in tracks {
             match &track.id {

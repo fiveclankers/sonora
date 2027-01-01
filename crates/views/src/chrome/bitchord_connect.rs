@@ -108,7 +108,7 @@ impl BitChordConnectPanel {
     }
 
     fn connect_manual(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let raw = single_line(self.addr.read(cx).text().trim()).to_string();
+        let raw = single_line(self.addr.read(cx).text().trim());
         if raw.is_empty() {
             return;
         }

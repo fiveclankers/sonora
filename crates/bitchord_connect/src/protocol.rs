@@ -29,7 +29,7 @@ pub fn is_portable_id(id: &str) -> bool {
 /// Extracts the Navidrome song ID from a `navidrome:<id>` identifier.
 pub fn parse_navidrome_id(id: &str) -> Option<&str> {
     id.strip_prefix(NAVIDROME_PREFIX)
-        .filter(|rest| !rest.is_empty())
+        .filter(|rest| !rest.trim().is_empty())
 }
 
 /// Formats a Navidrome song ID as a portable Connect track ID.
@@ -237,6 +237,9 @@ impl Default for State {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Queue {
+    /// An explicit edit from the controller, as distinct from a speaker report.
+    #[serde(default)]
+    pub edit: bool,
     pub tracks: Vec<ConnectTrack>,
     pub index: i32,
 }
@@ -257,6 +260,8 @@ pub struct Load {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Control {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<ConnectTrack>,
     pub action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_ms: Option<i64>,
@@ -399,6 +404,7 @@ mod tests {
         assert_eq!(navidrome_track_id("song1"), "navidrome:song1");
 
         assert!(!is_portable_id("navidrome:"));
+        assert!(!is_portable_id("navidrome:  "));
         assert!(!is_portable_id("local:/music/song.flac"));
         assert!(!is_portable_id("src:spotify:123"));
         assert!(!is_portable_id("too_short"));
@@ -465,6 +471,7 @@ mod tests {
                 ..State::default()
             }),
             ConnectMessage::Queue(Queue {
+                edit: false,
                 tracks: vec![sample_track.clone()],
                 index: 0,
             }),

@@ -71,6 +71,7 @@ struct LateSeek {
 /// reported to the account's other apps, their commands carried out, and the account's other
 /// devices to hand playback to. Only a provider that has such a network gives it anything to do.
 pub struct Devices {
+    phone: Option<crate::bitchord::PhonePlayback>,
     playback: Entity<Playback>,
     queue: Entity<Queue>,
     library: Entity<Library>,
@@ -168,6 +169,7 @@ impl Devices {
         let this = cx.weak_entity();
         playback.update(cx, |playback, _| playback.set_devices(this));
         let mut devices = Self {
+            phone: None,
             playback,
             queue,
             library,
@@ -340,20 +342,58 @@ impl Devices {
     /// own engine. `None` while playback is here or nowhere, including the moment between this app
     /// taking playback and the network saying so.
     pub fn steered(&self) -> Option<Elsewhere> {
+        if let Some(phone) = &self.phone {
+            return Some(phone.remote.clone());
+        }
         if !self.available() || self.claimed {
             return None;
         }
         self.elsewhere().cloned()
     }
 
+    /// Keep provider rosters and caches intact while the phone is selected.
+    pub(crate) fn follow_phone(
+        &mut self,
+        connect: &Entity<crate::BitChordConnect>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.observe(connect, |this, connect, cx| {
+            let next = connect.read(cx).phone_playback(cx);
+            if this.phone.is_none() && next.is_none() {
+                return;
+            }
+            this.phone = next;
+            this.tick(cx);
+            this.redraw(cx);
+        })
+        .detach();
+    }
+
+    fn shown_device(&self) -> Option<&Elsewhere> {
+        self.phone
+            .as_ref()
+            .map(|phone| &phone.remote)
+            .or_else(|| self.elsewhere())
+    }
+
+    pub(crate) fn enqueue_phone(&self, tracks: &[Track], cx: &App) -> Option<bool> {
+        Some(self.phone.as_ref()?.enqueue(tracks, self.session.read(cx)))
+    }
+
     /// Whether the metadata for `id` is read in.
     fn readable(&self, id: &str) -> bool {
-        self.listed.contains_key(id)
+        self.phone
+            .as_ref()
+            .map_or(&self.listed, |phone| &phone.listed)
+            .contains_key(id)
     }
 
     /// Addresses the provider's queue through its metadata cache without copying the play order.
     pub(crate) fn queue_tracks(&self, position: QueuePosition) -> Option<Track> {
         let listed = self.queue_row(position)?;
+        if let Some(phone) = &self.phone {
+            return phone.listed.get(&listed.id).cloned();
+        }
         let mut track = self.listed.get(&listed.id)?.clone();
         let added_by = listed.added_by.as_deref().and_then(|id| self.known(id));
         track.meta.edit(|meta| meta.added_by = added_by);
@@ -363,7 +403,7 @@ impl Devices {
     /// Whether [`Self::queue_tracks`] has a song at `position`, without copying it.
     pub(crate) fn has_queue_track(&self, position: QueuePosition) -> bool {
         self.queue_row(position)
-            .is_some_and(|listed| self.listed.contains_key(&listed.id))
+            .is_some_and(|listed| self.readable(&listed.id))
     }
 
     /// Whether the provider mixed the remote queue's song at `position` in as a recommendation.
@@ -374,7 +414,7 @@ impl Devices {
 
     /// The remote queue's row at `position`, where past places count readable rows only.
     fn queue_row(&self, position: QueuePosition) -> Option<&QueuedTrack> {
-        let remote = &self.elsewhere()?.state;
+        let remote = &self.shown_device()?.state;
         match position {
             QueuePosition::Past(at) => remote
                 .previous
@@ -392,10 +432,15 @@ impl Devices {
             QueuePosition::Upcoming(_) => true,
             QueuePosition::Current => return None,
         };
-        self.link.as_ref().filter(|link| link.queue_jump())?;
+        if self.phone.is_none() {
+            self.link.as_ref().filter(|link| link.queue_jump())?;
+        }
         let remote = self.steered()?;
         let track = self.queue_row(position)?;
-        if !forward && (track.queued || track.uid.is_empty() || remote.state.context.is_none()) {
+        if self.phone.is_none()
+            && !forward
+            && (track.queued || track.uid.is_empty() || remote.state.context.is_none())
+        {
             return None;
         }
         Some(crate::RemoteQueuePick {
@@ -408,6 +453,10 @@ impl Devices {
 
     /// Jumps to a row of another device's queue and shows it playing until the device reports it.
     pub(crate) fn jump_queue(&mut self, pick: &crate::RemoteQueuePick, cx: &mut Context<Self>) {
+        if let Some(phone) = &self.phone {
+            phone.jump(&pick.track);
+            return;
+        }
         let Some(link) = self.link.clone().filter(|link| link.queue_jump()) else {
             return;
         };
@@ -432,7 +481,7 @@ impl Devices {
     /// Counts readable rows, stopping upcoming at the first gap so Next never names a later song.
     pub(crate) fn queue_sections(&self) -> QueueSections {
         let remote = self
-            .elsewhere()
+            .shown_device()
             .map(|remote| &remote.state)
             .expect("remote queue requires remote playback");
         QueueSections::new(
@@ -498,6 +547,11 @@ impl Devices {
     /// Soloist is never offered as a device, so this stands in for a transfer to it. In a Jam the
     /// provider makes the transfer itself, since the queue is not this app's to load.
     pub fn take_back(&mut self, cx: &mut Context<Self>) {
+        if self.phone.is_some() {
+            let connect = crate::Sonora::global(cx).bitchord.clone();
+            cx.defer(move |cx| connect.update(cx, |connect, cx| connect.take_back(cx)));
+            return;
+        }
         let Some(remote) = self.steered() else {
             return;
         };
@@ -601,6 +655,10 @@ impl Devices {
 
     /// Sends a command to another device.
     pub fn control(&self, device: &str, command: Command) {
+        if let Some(phone) = self.phone.as_ref().filter(|p| p.remote.device.id == device) {
+            phone.control(command);
+            return;
+        }
         if let Some(link) = &self.link {
             link.send(Request::Control(device.to_owned(), command));
         }
@@ -610,6 +668,11 @@ impl Devices {
     /// The caller notifies playback, since playback may already be updating when this runs.
     pub(crate) fn set_volume(&mut self, device: &str, level: f32, cx: &mut Context<Self>) {
         self.control(device, Command::Volume(level));
+        if let Some(phone) = self.phone.as_mut().filter(|p| p.remote.device.id == device) {
+            phone.remote.device.volume = level;
+            cx.notify();
+            return;
+        }
         self.held_volume = Some(Held::new(device, level));
         if let Some(listed) = self
             .roster
@@ -640,6 +703,12 @@ impl Devices {
                 false => Command::Pause,
             },
         );
+        if let Some(phone) = self.phone.as_mut().filter(|p| p.remote.device.id == device) {
+            hold_playing(&mut phone.remote.state, playing);
+            self.tick(cx);
+            cx.notify();
+            return;
+        }
         self.held_playing = Some(Held::new(device, playing));
         if let Some(elsewhere) = self
             .roster
@@ -664,6 +733,11 @@ impl Devices {
     /// The caller notifies playback, since playback may already be updating when this runs.
     pub(crate) fn seek_device(&mut self, device: &str, at: Duration, cx: &mut Context<Self>) {
         self.control(device, Command::Seek(at));
+        if let Some(phone) = self.phone.as_mut().filter(|p| p.remote.device.id == device) {
+            phone.remote.state = Arc::new(seeked(&phone.remote.state, at));
+            cx.notify();
+            return;
+        }
         self.predict(device, Shifting::Seek, |state| Some(seeked(state, at)), cx);
     }
 
@@ -692,6 +766,12 @@ impl Devices {
         tracks: &[Track],
         cx: &mut Context<Self>,
     ) {
+        if let Some(phone) = self.phone.as_ref().filter(|p| p.remote.device.id == device) {
+            if phone.start(&start, tracks, self.session.read(cx)).is_none() {
+                Toasts::show(Outcome::Warning, "toast-bitchord-no-portable-track", cx);
+            }
+            return;
+        }
         for track in tracks {
             if let Some(id) = track.provider_id() {
                 self.listed
@@ -1290,7 +1370,7 @@ impl Devices {
     /// nothing plays or the song was queued by hand. The name comes from the song for an album and
     /// from the library for a playlist, so it can be missing.
     pub(crate) fn origin(&self, cx: &App) -> Option<Origin> {
-        let state = &self.elsewhere()?.state;
+        let state = &self.shown_device()?.state;
         let playing = state.track.as_ref().filter(|row| !row.queued)?;
         let (origin, name) = match state.context.as_ref()? {
             Collection::Album(id) => (
@@ -1348,7 +1428,9 @@ impl Devices {
         let mut seen = HashSet::new();
         let missing = window()
             .map(|listed| &listed.id)
-            .filter(|id| !self.readable(id) && !self.unreadable.contains(*id) && seen.insert(*id))
+            .filter(|id| {
+                !self.listed.contains_key(*id) && !self.unreadable.contains(*id) && seen.insert(*id)
+            })
             .take(QUEUE_READS)
             .cloned()
             .collect::<Vec<_>>();
@@ -1403,7 +1485,8 @@ impl Devices {
 
     /// Whether another device has playback that is moving on.
     fn moving(&self) -> bool {
-        self.available() && self.elsewhere().is_some_and(|e| e.state.playing)
+        self.steered()
+            .is_some_and(|e| e.state.playing && e.state.stamp.is_some())
     }
 
     /// Redraws a remote device's advancing clock until playback stops or moves here. Only the

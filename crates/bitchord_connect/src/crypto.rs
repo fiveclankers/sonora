@@ -242,8 +242,8 @@ fn iv(counter: u64) -> [u8; 12] {
 
 /// Computes HMAC-SHA256.
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(key)
-        .expect("HMAC accepts any key size");
+    let mut mac =
+        <Hmac<Sha256> as HmacKeyInit>::new_from_slice(key).expect("HMAC accepts any key size");
     mac.update(data);
     mac.finalize().into_bytes().into()
 }
@@ -302,7 +302,10 @@ mod tests {
         let server_nonce = server_nonce();
 
         let client_public = decode_public(&client_pub).unwrap();
-        assert_eq!(encode_public(&client_public).as_slice(), client_pub.as_slice());
+        assert_eq!(
+            encode_public(&client_public).as_slice(),
+            client_pub.as_slice()
+        );
 
         let client_secret = SecretKey::from_slice(&client_priv).unwrap();
         let pair = KeyPair {
@@ -347,7 +350,8 @@ mod tests {
         );
 
         // The desktop's first sealed frame, opened by the phone's side of the channel.
-        let frame = hex("0000000000000001127adc3851297a36a8a24bdb9988b8f379cba30a0503bff86b86cd81b0");
+        let frame =
+            hex("0000000000000001127adc3851297a36a8a24bdb9988b8f379cba30a0503bff86b86cd81b0");
         let mut phone = Channel::new(&s2c, &c2s);
         assert_eq!(
             String::from_utf8(phone.open(&frame).unwrap().unwrap()).unwrap(),

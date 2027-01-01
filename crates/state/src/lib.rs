@@ -572,6 +572,7 @@ pub fn init(
             cx,
         )
     });
+    devices.update(cx, |devices, cx| devices.follow_phone(&bitchord, cx));
     discord::attach(
         playback.clone(),
         settings.clone(),

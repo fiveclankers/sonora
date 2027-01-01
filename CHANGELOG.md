@@ -64,6 +64,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Detect successive fork releases when the upstream version stays the same.
+
 - Date liked shows when you favorited a song.
 - Now playing no longer darkens along its right and bottom edges.
 - The fullscreen visualizer stays blurred in Lyrics and Queue.

@@ -798,8 +798,7 @@ fn wanted(channel: Channel, offered: &str) -> bool {
     }
 }
 
-/// Splits a version into its release numbers and, for a nightly label such as
-/// `0.44.2-nightly.20261026`, the date it was built. A stable version has 0 for the date.
+/// Order the base version first, then the numeric fork revision or nightly date.
 fn ordered(version: &str) -> Option<(u64, u64, u64, u64)> {
     let (core, rest) = version
         .trim()
@@ -808,7 +807,21 @@ fn ordered(version: &str) -> Option<(u64, u64, u64, u64)> {
     let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
     let date = rest
         .strip_prefix("nightly.")
+        .or_else(|| rest.strip_prefix("fork."))
         .and_then(|date| date.parse().ok())
         .unwrap_or(0);
     Some((parts.next()??, parts.next()??, parts.next()??, date))
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::ordered;
+
+    #[test]
+    fn fork_revisions_compare_numerically_within_a_release() {
+        assert!(ordered("0.55.2-fork.10") > ordered("0.55.2-fork.9"));
+        assert!(ordered("0.55.2-fork.1") > ordered("0.55.2"));
+        assert!(ordered("0.55.3") > ordered("0.55.2-fork.90"));
+        assert!(ordered("0.55.2-nightly.20261027") > ordered("0.55.2-nightly.20261026"));
+    }
 }

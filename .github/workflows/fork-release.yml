@@ -1,22 +1,47 @@
 name: Fork Release (Linux + Windows)
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'Cargo.*'
+      - 'assets/**'
+      - 'packaging/windows/**'
+      - 'scripts/**'
+      - '.github/workflows/fork-release.yml'
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: Release tag to publish (e.g. v0.55.2-fork.1)
-        type: string
-        default: v0.55.2-fork.1
       publish_release:
         description: Publish AppImage + Windows installer to GitHub Releases
         type: boolean
         default: true
 
+concurrency:
+  group: sonora-fork-release
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  version:
+    if: github.repository == 'fiveclankers/sonora' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          base=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          [[ "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          echo "tag=v$base-fork.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+
   linux-appimage:
+    needs: version
     name: Linux x86_64 AppImage
     runs-on: ubuntu-22.04
     env:
@@ -69,7 +94,7 @@ jobs:
 
       - name: Package AppImage
         env:
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           set -euo pipefail
           NUMBER="${TAG#v}"
@@ -102,6 +127,7 @@ jobs:
 
           image="sonora-$TAG-$ARCH.AppImage"
           env -u VERSION ./appimagetool --runtime-file runtime AppDir "dist/$image"
+          "dist/$image" --version
           cp "target/$TARGET/release/sonora" "dist/sonora-$TAG-$TARGET"
           ls -lh dist/
 
@@ -113,6 +139,7 @@ jobs:
           if-no-files-found: error
 
   windows-installer:
+    needs: version
     name: Windows x86_64 Installer
     runs-on: windows-latest
     env:
@@ -161,7 +188,7 @@ jobs:
       - name: Build Windows installer
         shell: pwsh
         env:
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ needs.version.outputs.tag }}
           SONORA_ARCH: x64
           SONORA_SETUP: Sonora-Setup
         run: |
@@ -171,7 +198,7 @@ jobs:
 
           $number = $env:TAG.TrimStart("v")
           if ($number -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
-            $number = "0.55.2"
+            throw "Invalid release version: $number"
           }
           $env:SONORA_VERSION = $number
           @{ version = $number; channel = "stable"; commit = $env:GITHUB_SHA } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM build.json
@@ -180,6 +207,7 @@ jobs:
           $env:SONORA_DIST = (Resolve-Path "dist").Path
           $env:SONORA_LICENSES = (Resolve-Path "target/licenses").Path
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "packaging/windows/sonora.iss"
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path dist/Sonora-Setup.exe)) { throw "Installer build failed" }
           Get-ChildItem dist
 
       - name: Upload Windows artifacts
@@ -191,8 +219,10 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [linux-appimage, windows-installer]
-    if: ${{ inputs.publish_release }}
+    needs: [version, linux-appimage, windows-installer]
+    permissions:
+      contents: write
+    if: github.event_name == 'push' || inputs.publish_release
     runs-on: ubuntu-latest
 
     steps:
@@ -204,16 +234,13 @@ jobs:
       - name: Generate SHA256SUMS and publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           set -euo pipefail
           cd release-files
           sha256sum * > SHA256SUMS
-          cat SHA256SUMS
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" * -R "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$TAG" * -R "$GITHUB_REPOSITORY" \
-              --title "Sonora Fork ${TAG}" \
-              --notes "Personal fork with native BitChord Connect (QR pairing, manual/Tailscale IP, mDNS, and automatic Navidrome/YouTube provider-switching handoff)."
-          fi
+          sha256sum --check --strict SHA256SUMS
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          [[ "$head" == "$GITHUB_SHA" ]] || { echo "Superseded by newer main"; exit 0; }
+          gh release create "$TAG" * -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Sonora $TAG" --generate-notes --latest

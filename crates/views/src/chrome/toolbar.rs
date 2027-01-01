@@ -4,8 +4,8 @@ use std::rc::Rc;
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable as _, Pixels, Render, SharedString,
-    Window, canvas, div, px, rems,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable as _, MouseButton,
+    MouseDownEvent, Pixels, Render, SharedString, Subscription, Window, canvas, div, px, rems,
 };
 use input::FILTER_CONTEXT;
 use ui::{Activate, Dismiss, Input, Listing, PageDown, PageUp, SelectNext, SelectPrevious};
@@ -143,6 +143,11 @@ pub(crate) struct Toolbar {
     open: bool,
     /// Where focus was before the field took it, handed back when the field closes.
     restore: Option<FocusHandle>,
+    /// Closes an open field that loses focus while empty.
+    unfocused: Option<Subscription>,
+    /// Whether the field was open when the press on its button landed. The press takes the focus
+    /// and may close the field before the click arrives, which would open it again.
+    pressed_open: bool,
     /// The places of the tools and the search field, which grow and fold as they come and go.
     slots: Slots,
     /// How much room the page has for the toolbar.
@@ -156,6 +161,11 @@ pub(crate) struct Toolbar {
     covering: Sprung,
     /// Whether the other tools folded away for the field and are not all back yet.
     folded: bool,
+    /// How many times the toolbar came to rest. It is part of the toolbar's element id, so its
+    /// buttons forget the icons they showed on the page before.
+    visit: usize,
+    /// Whether an open field has yet to learn the room of the page it came to.
+    arriving: bool,
 }
 
 impl Toolbar {
@@ -181,6 +191,8 @@ impl Toolbar {
             tools: None,
             open: false,
             restore: None,
+            unfocused: None,
+            pressed_open: false,
             slots: Slots::new(rems(GAP)),
             room: Rc::default(),
             taken: Rc::default(),
@@ -188,6 +200,8 @@ impl Toolbar {
             width: Sprung::at(0.),
             covering: Sprung::at(0.),
             folded: false,
+            visit: 0,
+            arriving: false,
         }
     }
 
@@ -242,10 +256,15 @@ impl Toolbar {
         cx.notify();
     }
 
-    /// Shows the tools straight where they belong on the next frame, for a page that comes
-    /// back into view, so tools it gained or lost while away do not slide.
+    /// Shows the tools straight where they belong on the next frame, with no slide and no icon
+    /// swap. Call it on every move between pages and once a page learns which tools it has.
     pub fn rest(&mut self, cx: &mut Context<Self>) {
         self.slots.rest();
+        self.visit += 1;
+        self.arriving = self.open;
+        if self.arriving {
+            self.room.set(None);
+        }
         cx.notify();
     }
 
@@ -310,7 +329,7 @@ impl Toolbar {
                     ..Fit::default()
                 },
             };
-            if self.clearance() >= 1. {
+            if self.arriving || self.clearance() >= 1. {
                 self.width.jump(self.fit.width.as_f32());
                 self.covering.jump(f32::from(self.fit.covers));
             }
@@ -333,12 +352,27 @@ impl Toolbar {
         if !own.is_focused(window) {
             self.restore = window.focused(cx);
         }
+        if self.unfocused.is_none() {
+            self.unfocused = Some(cx.on_blur(&own, window, Self::leave));
+        }
         window.focus(&own, cx);
         cx.notify();
     }
 
-    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.open {
+    /// Closes the field once the focus has moved on, unless it holds a query, which still filters
+    /// the page. Another window coming to the front takes the focus only for a while.
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open && window.is_window_active() && self.input.read(cx).text().is_empty() {
+            self.close(window, cx);
+        }
+    }
+
+    fn toggle(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let open = match event {
+            ClickEvent::Mouse(_) => self.pressed_open,
+            _ => self.open,
+        };
+        match open {
             true => self.close(window, cx),
             false => self.focus(window, cx),
         }
@@ -348,6 +382,7 @@ impl Toolbar {
     /// it. Focus left on a field that is no longer drawn reaches no handler, shortcuts included.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = false;
+        self.unfocused = None;
         self.input.update(cx, |input, cx| input.set_text("", cx));
         let restore = self.restore.take();
         if self.input.read(cx).focus_handle(cx).is_focused(window) {
@@ -367,7 +402,11 @@ impl Render for Toolbar {
             None => Vec::new(),
         };
         let shown = (self.clearance(), self.beside());
+        if self.arriving {
+            self.slots.rest();
+        }
         let width = self.follow_fit(window, cx);
+        self.arriving &= self.open && self.room.get().is_none();
         let alone = self.open && self.fit.alone;
         let (mut leading, mut tools_after) = (Vec::new(), Vec::new());
         for tool in tools {
@@ -407,7 +446,7 @@ impl Render for Toolbar {
         let gap = rems(GAP).to_pixels(window.rem_size());
 
         div()
-            .on_children_prepainted(move |bounds, _, _| {
+            .on_children_prepainted(move |bounds, window, _| {
                 if !standing {
                     return;
                 }
@@ -416,9 +455,13 @@ impl Render for Toolbar {
                     .enumerate()
                     .filter(|(index, _)| Some(*index) != place)
                     .map(|(_, bounds)| bounds.size.width + gap);
-                taken.set(Some(others.fold(Pixels::ZERO, |sum, width| sum + width)));
+                let now = Some(others.fold(Pixels::ZERO, |sum, width| sum + width));
+                // The page made room for the toolbar of the frame before.
+                if taken.replace(now) != now {
+                    window.request_animation_frame();
+                }
             })
-            .id("toolbar")
+            .id(("toolbar", self.visit))
             .role(Role::Toolbar)
             .when(self.apply.is_some(), |this| {
                 this.aria_label(i18n::lookup("common-search", None))
@@ -467,7 +510,16 @@ impl Render for Toolbar {
                         .ghost()
                         .tint(cx.theme().muted_foreground)
                         .aria_expanded(self.open)
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))),
+                        .capture_any_mouse_down(cx.listener(
+                            |this, event: &MouseDownEvent, _, _| {
+                                if event.button == MouseButton::Left {
+                                    this.pressed_open = this.open;
+                                }
+                            },
+                        ))
+                        .on_click(
+                            cx.listener(|this, event, window, cx| this.toggle(event, window, cx)),
+                        ),
                 )
             })
             .children(tools_after)

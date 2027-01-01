@@ -43,6 +43,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Adopt native Liquid Glass window controls on macOS 26 and above.
 - A new look with round buttons, smooth corners and larger covers.
 - Search shows the best match, then songs, artists, albums and playlists.
 - Genres have colored cards of their own.
@@ -55,10 +56,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An artist's favorites open as a page you can sort and filter.
 - The German translation is complete again.
 - The volume icon animates and shows more waves at higher volume.
+- The mini player button sits in the title bar by default.
+- Move the account button within the title bar from Customize panels.
+- The song button on your Discord status opens the song on sono.rs.
+- Scrolling, lyrics and Now playing use less power and take less memory.
+- On Windows, Sonora uses almost no GPU while other windows cover it.
 
 ### Fixed
 
 - Date liked shows when you favorited a song.
+- Now playing no longer darkens along its right and bottom edges.
 - The fullscreen visualizer stays blurred in Lyrics and Queue.
 - Animations no longer jump by whole pixels on fast displays.
 - Player controls respond in Spotify Jams that Soloist plays.
@@ -94,6 +101,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - YouTube Music sign-ins on Windows no longer expire within hours.
 - Songs you play on Spotify show in your Spotify history again.
 - Shuffle leaves played songs alone, and turning it off restores the order.
+- YouTube Music playlists and liked songs show and sort by their real date added.
+- Songs downloaded before 0.55.2 play again on Windows and Linux. Found by @fr-hydrocarbon.
+- Opening Now playing for the first time no longer freezes for a moment.
 
 ## [0.55.2] - 2026-12-27
 

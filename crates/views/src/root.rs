@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gpui::{AnyView, Context, Entity, MouseButton, NavigationDirection, Render, Task};
 use gpui::{App, Font, FontFallbacks, SharedString, StyleRefinement, font, prelude::*};
 use gpui::{Pixels, Window, deferred, div};
@@ -53,6 +55,8 @@ use crate::{
     SettingsView, SongView, UserView,
 };
 
+/// How long a page has to be up before what starting or the page before it left behind is freed.
+const SETTLE: Duration = Duration::from_secs(4);
 /// How much smaller than its size the fullscreen player starts as it opens, zooming up to fill
 /// the window.
 const SHELL_ZOOM: f32 = 0.03;
@@ -221,6 +225,8 @@ pub struct Root {
     toolbar: Option<Entity<Toolbar>>,
     pending: Option<Focus>,
     navigation_transition: Option<Task<()>>,
+    /// Frees what starting or the last page left behind, once the page now up has been for a while.
+    settling: Option<Task<()>>,
     /// The entrance the shell plays as the window moves from one shell to another.
     shell_entrance: Option<Entrance>,
     /// How much of the fullscreen player its opening still hides, springing from 1 as it opens
@@ -268,6 +274,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        window.replay_root();
         cx.observe(&session, |this, session, cx| {
             if matches!(session.read(cx).state(), SessionState::SignedOut) {
                 this.navigation_transition = None;
@@ -297,8 +304,11 @@ impl Root {
         cx.subscribe(&navigation, |this, _, event, cx| {
             let NavigationEvent::Moved(destination) = event;
             this.transition_to(destination.clone(), cx);
+            this.settling = Some(settle(cx));
         })
         .detach();
+
+        ui::on_covers_freed(cx, |cx| Io::global(cx).trim_heap_after_burst());
 
         cx.subscribe(&Network::global(cx), |this, _, _: &Reconnected, cx| {
             this.reload(cx)
@@ -486,6 +496,7 @@ impl Root {
             toolbar: None,
             pending: None,
             navigation_transition: None,
+            settling: Some(settle(cx)),
             shell_entrance: None,
             shell_zoom: None,
             shell_leave: None,
@@ -1365,10 +1376,8 @@ impl Root {
             Destination::Customize => self.screens.customize.clone().into(),
         };
 
-        if let Some(toolbar) = toolbar
-            .as_ref()
-            .filter(|toolbar| self.toolbar.as_ref() != Some(toolbar))
-        {
+        // Library sections share a toolbar, so it rests on every move rather than on a new one.
+        if let Some(toolbar) = &toolbar {
             toolbar.update(cx, |toolbar, cx| toolbar.rest(cx));
         }
         self.toolbar = toolbar;
@@ -1378,6 +1387,18 @@ impl Root {
         });
         cx.notify();
     }
+}
+
+/// Waits out `SETTLE`, then frees the memory only starting or the last pages needed.
+fn settle(cx: &mut Context<Root>) -> Task<()> {
+    cx.spawn(async move |_, cx| {
+        cx.background_executor().timer(SETTLE).await;
+        cx.update(|cx| {
+            ui::settle_artwork_cache(cx);
+            cx.compact_windows();
+            Io::global(cx).trim_heap_after_burst();
+        });
+    })
 }
 
 const UI_FONT: &str = "Inter";
@@ -1666,6 +1687,9 @@ impl Render for Root {
         // bar under the fade moves along with the player's. The player is read only while it is
         // drawn, so a closed one redraws nothing when it changes.
         let drawn = matches!(self.view, RootView::Fullscreen) || left.is_some();
+        // Everything the player shows ends with the window, so a blur that read past the right or
+        // the bottom edge would find nothing there and darken towards it.
+        window.keep_backdrops_within_edges(drawn);
         let room = match drawn && self.shells.fullscreen.read(cx).tucks_cover(window) {
             false => 1.,
             true => match self.view {

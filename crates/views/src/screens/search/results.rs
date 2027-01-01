@@ -190,7 +190,7 @@ impl SearchView {
                 }
             }
         };
-        let covered = self.head(cx) + Chrome::foot_room(cx.theme().metrics.inset, cx);
+        let covered = self.head(cx) + Chrome::bottom(cx) + cx.theme().metrics.inset;
         let least = to + covered - scroll.bounds().size.height;
         let aim = goal.max(least).min(from).max(Pixels::ZERO);
         if aim != goal {
@@ -378,7 +378,7 @@ impl SearchView {
                     .aria_selected(true)
                     .aria_active_descendant()
             })
-            .when_some(self.transport(hit, &me, cx), |card, (playing, play)| {
+            .when_some(self.transport(hit, &me), |card, (playing, play)| {
                 card.play(playing, play)
             })
             .when_some(hit.pin(), Pinnable::pin)

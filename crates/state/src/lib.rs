@@ -33,6 +33,7 @@ mod panels;
 mod people;
 mod pins;
 mod playback;
+mod playback_status;
 mod portraits;
 mod potoken;
 mod profile;
@@ -116,6 +117,7 @@ pub use panels::{Item, Panels, Slot, Variant};
 pub use people::People;
 pub use pins::{PinSort, Pins, pinned_item, pinned_track, station_pin};
 pub use playback::{PinOrigin, Playback, PlaybackState, PositionTick, ScrubTick, Unreachable};
+pub use playback_status::PlaybackStatus;
 pub use portraits::Portraits;
 pub use profile::{Followed, Profile};
 pub use queue::{
@@ -188,7 +190,7 @@ const BLOCKING: usize = 8;
 /// How long an idle blocking thread lingers before it exits. A burst of cover reads should not
 /// leave its threads parked for the default ten seconds.
 const LINGER: Duration = Duration::from_secs(2);
-/// How long library work can go quiet before its freed pages are returned to the kernel.
+/// How long the work that frees much can go quiet before its pages are returned to the kernel.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const TRIM_QUIET: Duration = Duration::from_secs(2);
 
@@ -253,8 +255,9 @@ impl Io {
         self.runtime.spawn_blocking(func)
     }
 
-    /// Schedules a single glibc heap trim when requests from library work stop arriving.
-    pub(crate) fn trim_heap_after_burst(&self) {
+    /// Schedules a single glibc heap trim for when requests stop arriving. Call it where much was
+    /// just freed, such as after library work or on leaving a page.
+    pub fn trim_heap_after_burst(&self) {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         self.heap_trim.send_replace(());
     }
@@ -264,7 +267,7 @@ pub(crate) async fn join<T>(handle: JoinHandle<Result<T>>) -> Result<T> {
     handle.await?
 }
 
-/// Waits for library work to go quiet before taking the allocator lock on a blocking thread.
+/// Waits for the requests to go quiet before taking the allocator lock on a blocking thread.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 async fn trim_when_quiet(mut requests: tokio::sync::watch::Receiver<()>) {
     while requests.changed().await.is_ok() {

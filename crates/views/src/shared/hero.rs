@@ -9,7 +9,7 @@ use gpui::{
 };
 use i18n::t;
 use music::{Album, Track, TrackId};
-use state::{Origin, Playback};
+use state::{Origin, Playback, PlaybackStatus};
 use ui::{
     ActiveTheme as _, Artwork, Badge, Button, Flight, LEADING, Label, MenuItem, Perch, Pin,
     Pinnable as _, Skeleton, Smooth as _, Springs, Sprung, TableState, Text, Theme, Tipped as _,
@@ -17,7 +17,7 @@ use ui::{
 };
 
 use crate::chrome::{Chrome, Toolbar, ToolbarRoom};
-use crate::shared::tracks::{TrackSource, TrackTable as _, track_playback};
+use crate::shared::tracks::{TrackSource, TrackTable as _};
 
 /// How wide a hero's cover stands, as a share of the content area, between the two sizes the
 /// metrics hold it to.
@@ -156,7 +156,8 @@ pub(crate) struct HeroMetaStrip {
     items: Vec<MetaItem>,
     /// The room kept around a strip held to one line, see [`HeroMetaStrip::one_line`].
     one_line: Option<Pixels>,
-    /// How far the lead has sunk into the colour of the facts after it, from 0 to 1.
+    /// How far the lead has sunk into the colour of the facts after it, from 0 to 1. Those facts
+    /// fade out along with it.
     sunk: f32,
 }
 
@@ -188,8 +189,9 @@ impl HeroMetaStrip {
         self
     }
 
-    /// Sinks the lead into the colour of the other facts by `sunk`. A folded header stands the
-    /// strip right under the title, where two bright names would compete.
+    /// Sinks the lead into the colour of the other facts by `sunk` and fades those facts out. A
+    /// folded header stands the strip right under the title, where two bright names would compete
+    /// and more than the lead is clutter. A strip without a lead keeps its facts.
     fn sunk(mut self, sunk: f32) -> Self {
         self.sunk = sunk;
         self
@@ -223,7 +225,15 @@ impl RenderOnce for HeroMetaStrip {
             });
 
         let lead = mix(theme.foreground, theme.muted_foreground, self.sunk);
+        let led = self
+            .items
+            .iter()
+            .any(|item| matches!(item, MetaItem::Lead(_)));
         for (index, item) in self.items.into_iter().enumerate() {
+            let fading = led && !matches!(item, MetaItem::Lead(_));
+            if fading && self.sunk >= 1. {
+                continue;
+            }
             let item = match item {
                 MetaItem::Lead(draw) => draw(lead),
                 MetaItem::Text(text) => Label::new(text)
@@ -238,6 +248,9 @@ impl RenderOnce for HeroMetaStrip {
                     .flex_none()
                     .items_center()
                     .gap_1()
+                    .when(fading && self.sunk > 0., |this| {
+                        this.opacity(1. - self.sunk)
+                    })
                     .when(index > 0, |this| this.child("·"))
                     .child(item),
             );
@@ -280,7 +293,7 @@ impl RenderOnce for HeroMetaStrip {
 
 /// The tracks ready to play, or a collection to load when its button is pressed.
 enum Listing {
-    Owned(Vec<Track>),
+    Owned(Rc<Vec<Track>>),
     Listed(Entity<TableState<TrackSource>>),
     Origin(Option<Origin>),
 }
@@ -322,7 +335,7 @@ impl Listing {
                 }
                 return;
             }
-            Self::Owned(tracks) => tracks.clone(),
+            Self::Owned(tracks) => tracks.to_vec(),
             Self::Listed(table) => table.ordered(cx),
         };
         let from = self.whence(cx);
@@ -347,7 +360,7 @@ pub(crate) struct HeroPlayButton {
 impl HeroPlayButton {
     pub(crate) fn new(
         id: impl Into<ElementId>,
-        tracks: Vec<Track>,
+        tracks: Rc<Vec<Track>>,
         playback: Entity<Playback>,
     ) -> Self {
         Self {
@@ -369,7 +382,7 @@ impl HeroPlayButton {
     /// starts the tracks from a random one, never mirroring the transport state.
     pub(crate) fn shuffle(
         id: impl Into<ElementId>,
-        tracks: Vec<Track>,
+        tracks: Rc<Vec<Track>>,
         playback: Entity<Playback>,
     ) -> Self {
         Self {
@@ -478,15 +491,13 @@ impl RenderOnce for HeroPlayButton {
             return div().flex().child(self.shuffle_button(cx));
         }
         let playing = {
-            let playback = self.playback.read(cx);
+            let status = PlaybackStatus::of(self.playback.read(cx), cx);
             match self.listing.whence(cx) {
-                Some(origin) => playback.playing_from(&origin, cx),
-                None => {
-                    let (current, control) = track_playback(playback, cx);
-                    current
-                        .filter(|current| self.listing.holds(current, cx))
-                        .and(control)
-                }
+                Some(origin) => status.playing_from(&origin),
+                None => status
+                    .track
+                    .filter(|current| self.listing.holds(current, cx))
+                    .and(status.control),
             }
         };
         let disabled = !self.listing.can_start(cx);

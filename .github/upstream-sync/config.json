@@ -1,0 +1,168 @@
+{
+  "repo": "fiveclankers/sonora",
+  "upstream_repo": "sonorahq/sonora",
+  "upstream_branch": "main",
+  "target_branch": "main",
+  "review_branch": "sync/upstream-main",
+  "release_workflow": "fork-release.yml",
+  "release_paths": [
+    "crates/**",
+    "Cargo.*",
+    "assets/**",
+    "packaging/windows/**",
+    "scripts/**",
+    ".github/workflows/fork-release.yml"
+  ],
+  "sensitive_globs": {
+    "workflow": [
+      ".github/**"
+    ],
+    "build-dependency": [
+      "Cargo.toml",
+      "Cargo.lock",
+      "**/Cargo.toml",
+      "**/Cargo.lock",
+      "rust-toolchain.toml",
+      ".cargo/**",
+      "build.rs",
+      "**/build.rs",
+      "flake.nix",
+      "flake.lock",
+      ".envrc",
+      "packaging/**",
+      "**/.gitmodules",
+      "**/.gitattributes",
+      "**/.lfsconfig",
+      "**/rust-toolchain",
+      "**/rust-toolchain.toml",
+      "**/.cargo/**"
+    ],
+    "script": [
+      "scripts/**"
+    ],
+    "critical-fork-path": [
+      "crates/state/src/updates/**",
+      "crates/bitchord_connect/**",
+      "crates/state/src/bitchord.rs",
+      "crates/state/src/bitchord/**",
+      "crates/state/src/devices.rs",
+      "crates/state/src/playback.rs",
+      "crates/state/src/lib.rs",
+      "crates/views/src/chrome/bitchord_connect.rs",
+      "crates/views/src/chrome/player_bar.rs",
+      "crates/views/src/chrome/mod.rs",
+      "crates/views/src/root.rs",
+      "assets/i18n/en-US/player.ftl",
+      "assets/i18n/en-US/toasts.ftl"
+    ]
+  },
+  "sensitive_extensions": [
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".py",
+    ".ps1",
+    ".bat",
+    ".cmd",
+    ".rb",
+    ".pl",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts"
+  ],
+  "overlap_exclude_globs": [
+    "CHANGELOG.md"
+  ],
+  "invariants": {
+    "required_files": [
+      ".github/workflows/fork-release.yml",
+      "crates/bitchord_connect/Cargo.toml",
+      "crates/state/src/bitchord.rs",
+      "crates/state/src/bitchord/phone.rs",
+      "crates/state/src/bitchord/transport_test.rs",
+      "crates/views/src/chrome/bitchord_connect.rs"
+    ],
+    "forbidden_globs": [],
+    "file_contains": [
+      {
+        "path": "crates/state/src/updates/mod.rs",
+        "description": "Fork GitHub Releases endpoint and fork revision version ordering",
+        "substrings": [
+          "https://api.github.com/repos/fiveclankers/sonora/releases",
+          "strip_prefix(\"fork.\")",
+          "fork_revisions_compare_numerically_within_a_release"
+        ]
+      },
+      {
+        "path": "Cargo.toml",
+        "description": "Workspace bitchord_connect crate wiring",
+        "substrings": [
+          "bitchord_connect = { path = \"crates/bitchord_connect\" }"
+        ]
+      },
+      {
+        "path": "crates/state/Cargo.toml",
+        "description": "State crate dependency on bitchord_connect",
+        "substrings": [
+          "bitchord_connect"
+        ]
+      },
+      {
+        "path": "crates/state/src/lib.rs",
+        "description": "BitChordConnect initialization and phone device syncing",
+        "substrings": [
+          "mod bitchord;",
+          "pub bitchord: Entity<BitChordConnect>",
+          "devices.follow_phone(&bitchord, cx)"
+        ]
+      },
+      {
+        "path": "crates/state/src/playback.rs",
+        "description": "Remote phone queue forwarding",
+        "substrings": [
+          "enqueue_phone(tracks, cx)"
+        ]
+      },
+      {
+        "path": "crates/views/src/chrome/mod.rs",
+        "description": "BitChordConnectPanel chrome export",
+        "substrings": [
+          "mod bitchord_connect;",
+          "BitChordConnectPanel"
+        ]
+      },
+      {
+        "path": "crates/views/src/chrome/player_bar.rs",
+        "description": "BitChordConnectButton player bar integration",
+        "substrings": [
+          "BitChordConnectButton"
+        ]
+      },
+      {
+        "path": "crates/views/src/root.rs",
+        "description": "BitChordConnectPanel overlay mounting",
+        "substrings": [
+          "BitChordConnectPanel",
+          "overlays.mount(&self.bitchord_connect"
+        ]
+      },
+      {
+        "path": ".github/workflows/fork-release.yml",
+        "description": "Fork release repository guard",
+        "substrings": [
+          "fiveclankers/sonora"
+        ]
+      }
+    ],
+    "file_not_contains": [
+      {
+        "path": "crates/state/src/updates/mod.rs",
+        "description": "Must not revert release API URL to upstream sonorahq/sonora",
+        "substrings": [
+          "const RELEASES: &str = \"https://api.github.com/repos/sonorahq/sonora/releases\";"
+        ]
+      }
+    ]
+  }
+}

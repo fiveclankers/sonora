@@ -1,0 +1,214 @@
+name: Upstream Sync
+
+on:
+  # A tooling change validates the automation without merging or releasing.
+  push:
+    branches: [main]
+    paths:
+      - '.github/upstream-sync/**'
+      - '.github/workflows/upstream-sync.yml'
+  schedule:
+    - cron: '43 4,16 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Analyze and verify without pushing, opening PRs, or dispatching releases
+        type: boolean
+        default: false
+      force_pr:
+        description: Send even clean, verified updates to the review PR instead of auto-merging
+        type: boolean
+        default: false
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  prepare:
+    if: github.repository == 'fiveclankers/sonora' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      up_to_date: ${{ steps.prepare.outputs.up_to_date }}
+      merge_status: ${{ steps.prepare.outputs.merge_status }}
+      should_verify: ${{ steps.prepare.outputs.should_verify }}
+      base_sha: ${{ steps.prepare.outputs.base_sha }}
+      upstream_sha: ${{ steps.prepare.outputs.upstream_sha }}
+      merge_tree: ${{ steps.prepare.outputs.merge_tree }}
+      sensitive: ${{ steps.prepare.outputs.sensitive }}
+      invariants_ok: ${{ steps.prepare.outputs.invariants_ok }}
+      needs_release: ${{ steps.prepare.outputs.needs_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check fork identity and exercise sync decisions
+        run: |
+          python3 -B .github/upstream-sync/sync.py check-invariants --config .github/upstream-sync/config.json --repo-dir .
+          # Negative test cases emit simulated errors. Only show them if the suite fails.
+          python3 -B .github/upstream-sync/test_sync.py > "$RUNNER_TEMP/sync-tests.log" 2>&1 || {
+            sed 's/^/test | /' "$RUNNER_TEMP/sync-tests.log"
+            exit 1
+          }
+
+      - name: Stage trusted sync tooling
+        run: |
+          mkdir -p "$RUNNER_TEMP/upstream-sync"
+          cp .github/upstream-sync/sync.py .github/upstream-sync/config.json "$RUNNER_TEMP/upstream-sync/"
+
+      - name: Prepare and classify upstream merge
+        id: prepare
+        run: |
+          python3 -B "$RUNNER_TEMP/upstream-sync/sync.py" prepare \
+            --config "$RUNNER_TEMP/upstream-sync/config.json" \
+            --repo-dir "$GITHUB_WORKSPACE" \
+            --report-out "$RUNNER_TEMP/sync-report.json" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Summarize upstream comparison
+        env:
+          CURRENT: ${{ steps.prepare.outputs.up_to_date }}
+          UPSTREAM: ${{ steps.prepare.outputs.upstream_sha }}
+          STATUS: ${{ steps.prepare.outputs.merge_status }}
+        run: |
+          if [[ "$CURRENT" == true ]]; then
+            echo "Already up to date with upstream at \`$UPSTREAM\`." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Upstream at \`$UPSTREAM\` produced a \`$STATUS\` merge." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload sync report
+        if: steps.prepare.outputs.up_to_date != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-sync-report
+          path: ${{ runner.temp }}/sync-report.json
+          retention-days: 7
+          if-no-files-found: error
+
+  verify:
+    needs: prepare
+    if: >-
+      github.repository == 'fiveclankers/sonora' &&
+      needs.prepare.outputs.should_verify == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Stage trusted sync tooling
+        run: |
+          mkdir -p "$RUNNER_TEMP/upstream-sync"
+          cp .github/upstream-sync/sync.py .github/upstream-sync/config.json "$RUNNER_TEMP/upstream-sync/"
+
+      - name: Reconstruct verified merge candidate
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+          MERGE_TREE: ${{ needs.prepare.outputs.merge_tree }}
+        run: |
+          python3 -B "$RUNNER_TEMP/upstream-sync/sync.py" reconstruct \
+            --config "$RUNNER_TEMP/upstream-sync/config.json" \
+            --repo-dir "$GITHUB_WORKSPACE" \
+            --base-sha "$BASE_SHA" \
+            --upstream-sha "$UPSTREAM_SHA" \
+            --expected-tree "$MERGE_TREE" \
+            --check-policy
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake \
+            libasound2-dev libfontconfig1-dev libfreetype-dev \
+            libx11-dev libxcb1-dev libxcursor-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libdbus-1-dev
+
+      - name: Set up Rust toolchain
+        run: rustup toolchain install
+
+      - name: Restore Cargo cache (read-only)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ci-test
+          save-if: false
+
+      - name: Run workspace unit and Connect tests
+        run: >-
+          cargo test --workspace --locked --lib --tests --bins
+          --config 'profile.dev.debug="line-tables-only"'
+          --config 'profile.dev.package.ui.opt-level=0'
+          --config 'profile.dev.package.views.opt-level=0'
+          --config 'profile.dev.package.engine.opt-level=0'
+          --config 'profile.dev.package.sound.opt-level=0'
+
+  finalize:
+    needs: [prepare, verify]
+    if: >-
+      ${{ !cancelled() &&
+      github.repository == 'fiveclankers/sonora' &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.up_to_date != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Stage trusted sync tooling
+        run: |
+          mkdir -p "$RUNNER_TEMP/upstream-sync"
+          cp .github/upstream-sync/sync.py .github/upstream-sync/config.json "$RUNNER_TEMP/upstream-sync/"
+
+      - name: Download sync report
+        uses: actions/download-artifact@v4
+        with:
+          name: upstream-sync-report
+          path: ${{ runner.temp }}/sync-report
+
+      - name: Finalize merge or manual review handoff
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          DRY_RUN: ${{ github.event_name == 'push' || inputs.dry_run == true }}
+          FORCE_PR: ${{ inputs.force_pr == true }}
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+          MERGE_TREE: ${{ needs.prepare.outputs.merge_tree }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 -B "$RUNNER_TEMP/upstream-sync/sync.py" finalize \
+            --config "$RUNNER_TEMP/upstream-sync/config.json" \
+            --repo-dir "$GITHUB_WORKSPACE" \
+            --report "$RUNNER_TEMP/sync-report/sync-report.json" \
+            --verify-result "$VERIFY_RESULT" \
+            --dry-run "$DRY_RUN" \
+            --force-pr "$FORCE_PR" \
+            --expected-base-sha "$BASE_SHA" \
+            --expected-upstream-sha "$UPSTREAM_SHA" \
+            --expected-merge-tree "$MERGE_TREE" \
+            --run-url "$RUN_URL" \
+            --summary-file "$GITHUB_STEP_SUMMARY"

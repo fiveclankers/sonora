@@ -295,3 +295,4 @@ toast-bitchord-sign-in-provider = Sign in to { $name } to hand off this track
 toast-bitchord-provider-busy = Another sign-in is in progress. Try again in a moment
 toast-bitchord-switch-failed = Could not switch to { $name }
 toast-bitchord-load-failed = Could not load that track from your phone
+toast-bitchord-transfer-failed = { $name } could not accept this track

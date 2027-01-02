@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -239,6 +239,7 @@ struct OverrideEngine {
 /// priority lookup.
 struct PriorityPlan {
     song: music::SongRef,
+    explicit_navidrome_id: Option<String>,
     candidates: Vec<(&'static str, Arc<dyn music::MusicProvider>)>,
     skip_kinds: HashSet<&'static str>,
 }
@@ -361,6 +362,12 @@ pub struct Playback {
     /// Tracks `(original_track_id, provider_kind)` that failed at runtime so immediate retries
     /// skip straight to the next priority tier (e.g. Navidrome -> Apple -> YouTube) without race.
     failed_overrides: HashSet<(String, &'static str)>,
+    /// Explicit Navidrome song IDs attached to queue tracks arriving over Connect (for example a
+    /// `navidrome:<id>` track carrying a YouTube fallback), honored even when Apple preference is
+    /// disabled.
+    explicit_navidrome: HashMap<TrackId, String>,
+    /// Pre-resolved higher-priority overrides ready to play immediately without a second lookup.
+    prefetched_overrides: HashMap<TrackId, ResolvedAlternative>,
     priority: Arc<tokio::sync::Mutex<PriorityCache>>,
     session: Entity<Session>,
     queue: Entity<Queue>,
@@ -396,8 +403,9 @@ pub struct Playback {
     /// of the equalizer.
     analyzer: Analyzer,
     /// What the engines reported about the sound of the last few tracks they opened, newest
-    /// last, for the signal path.
-    signals: VecDeque<(TrackId, TrackSignal)>,
+    /// last, tagged by `(track_id, override_slug)` so a primary or prior override's format can
+    /// never leak onto a different serving engine.
+    signals: VecDeque<(TrackId, Option<&'static str>, TrackSignal)>,
     /// The request for more songs that keeps the queue going. The queue knows an answer it no
     /// longer waits for, so dropping this is never needed to stop one.
     refill: Option<Task<()>>,
@@ -617,6 +625,8 @@ impl Playback {
             override_engine: None,
             active_override: None,
             failed_overrides: HashSet::new(),
+            explicit_navidrome: HashMap::new(),
+            prefetched_overrides: HashMap::new(),
             priority: Arc::new(tokio::sync::Mutex::new(PriorityCache::default())),
             session,
             queue,
@@ -996,6 +1006,19 @@ impl Playback {
         self.load_after(track, Start::Pick, cx);
     }
 
+    /// Records explicit Navidrome song IDs for queue tracks originating from Connect `navidrome:`
+    /// entries so signed-in Navidrome plays them even when Apple Music preference is turned off.
+    pub(crate) fn set_explicit_navidrome(&mut self, map: HashMap<TrackId, String>) {
+        self.explicit_navidrome = map;
+        self.prefetched_overrides.clear();
+    }
+
+    /// Stages a pre-resolved override for `original_id` so the next load plays it immediately
+    /// without repeating network lookups.
+    pub(crate) fn stage_override(&mut self, original_id: TrackId, alt: ResolvedAlternative) {
+        self.prefetched_overrides.insert(original_id, alt);
+    }
+
     /// Active higher-priority audio substitute (Navidrome or Apple Music AAC) playing for the
     /// current track, when one is in use.
     pub(crate) fn active_override(&self) -> Option<&ActiveOverride> {
@@ -1058,27 +1081,36 @@ impl Playback {
     }
 
     /// For the signal path, `None` while no engine is up for the track loaded now. Otherwise
-    /// what its engine reported about the track's sound, `None` inside until it opened it.
+    /// what its current serving engine reported about the track's sound, `None` inside until it
+    /// opened it.
     pub fn track_signal(&self) -> Option<Option<&TrackSignal>> {
         let id = self.track.as_ref()?.id.as_ref()?;
         self.active_engine()?;
+        let override_slug = self.active_override().map(|ov| ov.slug);
         Some(
             self.signals
                 .iter()
                 .rev()
-                .find(|(known, _)| known == id)
-                .map(|(_, track)| track),
+                .find(|(known, source, _)| known == id && *source == override_slug)
+                .map(|(_, _, track)| track),
         )
     }
 
-    /// Keeps what an engine reported about the sound of track `id`, in place of any older
-    /// report for it.
-    fn learn_signal(&mut self, id: TrackId, track: TrackSignal, cx: &mut Context<Self>) {
-        self.signals.retain(|(known, _)| *known != id);
+    /// Keeps what an engine reported about the sound of track `id` for `override_slug`, in place
+    /// of any older report for that same engine.
+    fn learn_signal(
+        &mut self,
+        id: TrackId,
+        override_slug: Option<&'static str>,
+        track: TrackSignal,
+        cx: &mut Context<Self>,
+    ) {
+        self.signals
+            .retain(|(known, source, _)| !(*known == id && *source == override_slug));
         if self.signals.len() == SIGNALS {
             self.signals.pop_front();
         }
-        self.signals.push_back((id, track));
+        self.signals.push_back((id, override_slug, track));
         cx.notify();
     }
 
@@ -1115,25 +1147,32 @@ impl Playback {
         }
     }
 
-    /// Priority candidates (`Navidrome > Apple Music AAC > YouTube`) to check when the user opted
-    /// into higher-priority playback. Applies on YouTube sessions (checking Navidrome then Apple
-    /// Music) and on Apple Music sessions (checking Navidrome first).
+    /// Priority candidates (`Navidrome > Apple Music AAC > YouTube`) to check when either the
+    /// track carries an explicit Connect Navidrome ID (honored even with Apple preference off) or
+    /// the user opted into higher-priority playback.
     fn priority_candidates(&self, track: &Track, cx: &App) -> Option<PriorityPlan> {
         let id = track.id.as_ref()?;
         if id.plays_locally() {
             return None;
         }
         let settings = self.settings.read(cx);
-        if !settings.prefer_apple_over_youtube() || settings.offline_mode() {
+        if settings.offline_mode() {
+            return None;
+        }
+        let explicit_navidrome_id = self.explicit_navidrome.get(id).cloned();
+        let prefer_apple = settings.prefer_apple_over_youtube();
+        if explicit_navidrome_id.is_none() && !prefer_apple {
             return None;
         }
         let session = self.session.read(cx);
         let active_kind = session.provider_slug().map(music::credentials::kind)?;
-        let ladder: &[&'static str] = match active_kind {
-            YOUTUBE_SLUG => &[SUBSONIC_SLUG, APPLE_SLUG],
-            APPLE_SLUG => &[SUBSONIC_SLUG],
-            _ => return None,
-        };
+        let ladder: &[&'static str] =
+            match (active_kind, prefer_apple, explicit_navidrome_id.is_some()) {
+                (YOUTUBE_SLUG, true, _) => &[SUBSONIC_SLUG, APPLE_SLUG],
+                (YOUTUBE_SLUG, false, true) => &[SUBSONIC_SLUG],
+                (APPLE_SLUG, true, _) | (APPLE_SLUG, false, true) => &[SUBSONIC_SLUG],
+                _ => return None,
+            };
         let song = song_ref_for_track(track)?;
         let key = id.to_string();
         let skip_kinds: HashSet<&'static str> = ladder
@@ -1143,14 +1182,15 @@ impl Playback {
             .collect();
         let mut candidates = Vec::new();
         for &kind in ladder {
-            if !skip_kinds.contains(kind)
-                && let Some(provider) = session.stored_provider(kind)
-            {
-                candidates.push((kind, provider));
+            if !skip_kinds.contains(kind) {
+                for provider in session.stored_providers(kind) {
+                    candidates.push((kind, provider));
+                }
             }
         }
         (!candidates.is_empty()).then_some(PriorityPlan {
             song,
+            explicit_navidrome_id,
             candidates,
             skip_kinds,
         })
@@ -1160,6 +1200,8 @@ impl Playback {
         self.retire_override();
         self.active_override = None;
         self.failed_overrides.clear();
+        self.explicit_navidrome.clear();
+        self.prefetched_overrides.clear();
         if let Some(io) = cx.try_global::<Io>().cloned() {
             let priority = self.priority.clone();
             drop(io.spawn(async move {
@@ -1263,6 +1305,10 @@ impl Playback {
             self.throttles = 0;
         }
 
+        let was_preloaded = self.preloaded.as_ref().is_some_and(|held| held.id == id);
+        if !was_preloaded {
+            self.signals.retain(|(known, _, _)| *known != id);
+        }
         // a station tuned in again starts bare, rather than as the song it last named
         self.track = Some(self.on_air.reset(track));
         // the same song starting over takes the hold away as another one does
@@ -1285,12 +1331,33 @@ impl Playback {
             .unwrap_or_default()
             .max(start.debounce());
 
-        let priority_job = self
-            .priority_candidates(track, cx)
-            .zip(cx.try_global::<Io>().cloned());
+        let prefetched = self.prefetched_overrides.remove(&id);
+        let priority_job = match prefetched.is_some() {
+            true => None,
+            false => self
+                .priority_candidates(track, cx)
+                .zip(cx.try_global::<Io>().cloned()),
+        };
 
         self.load = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
+            if let Some(alt) = prefetched {
+                this.update(cx, |this, cx| {
+                    if this.track.as_ref().and_then(|t| t.id.as_ref()) != Some(&id) {
+                        return;
+                    }
+                    if this.intent == Intent::Pause {
+                        return this.hold(at, cx);
+                    }
+                    let failed_kind = alt.kind;
+                    if this.start_override_track(&id, alt, at, cx) {
+                        return;
+                    }
+                    this.continue_after_override_failure(&id, failed_kind, at, cx);
+                })
+                .ok();
+                return;
+            }
             if let Some((plan, io)) = priority_job {
                 let (still_active, priority_cache) = this
                     .update(cx, |this, cx| {
@@ -1314,6 +1381,7 @@ impl Playback {
                             cache,
                             original_key,
                             plan.song,
+                            plan.explicit_navidrome_id,
                             plan.candidates,
                             plan.skip_kinds,
                         ))
@@ -1392,6 +1460,8 @@ impl Playback {
             self.start_override_engine(alt.kind, alt.slug, alt.playback, cx);
         }
         self.silence_primary_and_local();
+        self.signals
+            .retain(|(known, source, _)| !(known == original_id && *source == Some(alt.slug)));
         self.active_override = Some(ActiveOverride {
             kind: alt.kind,
             slug: alt.slug,
@@ -3870,7 +3940,7 @@ impl Playback {
     /// and lifts a refusal the old one ran into. The track carries over where it stands. What the
     /// old engine said of its sound is dropped, since Soloist reports nothing to replace it.
     pub(crate) fn switch_engine(&mut self, cx: &mut Context<Self>) {
-        self.signals.retain(|(id, _)| id.plays_locally());
+        self.signals.retain(|(id, _, _)| id.plays_locally());
         self.refused = None;
         self.failures = 0;
         self.restart_engine(cx);
@@ -4237,7 +4307,7 @@ impl Playback {
         };
         if let BackendEvent::Signal { id, track } = event {
             if &id == sub_id {
-                self.learn_signal(ov.original_id, track, cx);
+                self.learn_signal(ov.original_id, Some(ov.slug), track, cx);
             }
             return;
         }
@@ -4261,6 +4331,9 @@ impl Playback {
                 if let Some(engine) = self.override_engine.as_ref() {
                     engine.player.stop();
                 }
+                self.signals.retain(|(known, source, _)| {
+                    !(*known == ov.original_id && *source == Some(ov.slug))
+                });
                 self.active_override = None;
                 self.continue_after_override_failure(&ov.original_id, ov.kind, at, cx);
                 cx.notify();
@@ -4294,7 +4367,7 @@ impl Playback {
         }
         // kept for whichever track it names, since a queued track reports before it plays
         if let BackendEvent::Signal { id, track } = event {
-            self.learn_signal(id, track, cx);
+            self.learn_signal(id, None, track, cx);
             return;
         }
         // another app asked the engine for something, which Devices carries out as it does a
@@ -4613,7 +4686,9 @@ impl Playback {
         self.retire_override();
         self.active_override = None;
         self.failed_overrides.clear();
-        self.signals.retain(|(id, _)| id.plays_locally());
+        self.explicit_navidrome.clear();
+        self.prefetched_overrides.clear();
+        self.signals.retain(|(id, _, _)| id.plays_locally());
         self.on_air.forget_covers();
 
         if !self.local_active() {

@@ -708,6 +708,100 @@ impl Scrobbling {
         scrobbling
     }
 
+    /// Hermetic test constructor that exercises the real `Scrobbling` state machine without
+    /// loading real user scrobbler credentials from disk or contacting external services.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        playback: Entity<Playback>,
+        session: Entity<Session>,
+        settings: Entity<AppSettings>,
+        library: &Entity<Library>,
+        network: &Entity<Network>,
+        database: Database,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let io = Io::global(cx);
+        cx.subscribe(&settings, |this, _, _: &Reloaded, cx| this.rebuild(cx))
+            .detach();
+        cx.observe(&settings, |this, _, cx| this.sync_mute(cx))
+            .detach();
+        cx.subscribe(library, |this, _, event, _| {
+            if let LibraryEvent::TrackFavoriteChanged(track, saved) = event {
+                for row in &this.rows {
+                    row.favorite(track, *saved);
+                }
+            }
+        })
+        .detach();
+        cx.subscribe(network, |this, _, _: &Reconnected, _| {
+            this.rows.iter_mut().for_each(|row| row.hand(true))
+        })
+        .detach();
+        cx.subscribe(&playback, |this, _, event, cx| match event {
+            PlaybackEvent::StartedPlayback => this.begin(cx),
+            PlaybackEvent::EndedPlayback => this.end(cx),
+            PlaybackEvent::Paused | PlaybackEvent::Seeked => this.moved(cx),
+        })
+        .detach();
+        cx.subscribe(&session, |this, _, event, _| {
+            let streaming = this.active.current().is_some_and(|id| !id.is_local());
+            if matches!(event, SessionEvent::SignedOut) && streaming {
+                this.left = Cause::Listener;
+                this.forget();
+            }
+        })
+        .detach();
+        cx.observe(&playback, |this, _, cx| this.tick(cx)).detach();
+        let ticks = playback.read(cx).ticks().clone();
+        cx.observe(&ticks, |this, _, cx| this.tick(cx)).detach();
+
+        let (verdicts, mut heard) = mpsc::unbounded_channel::<Verdict>();
+        let hearing = cx.spawn(async move |this, cx| {
+            while let Some(verdict) = heard.recv().await {
+                if this
+                    .update(cx, |this, cx| this.judged(verdict, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let rows = scrobble::services()
+            .into_iter()
+            .map(ScrobbleRow::new)
+            .collect();
+        let mut scrobbling = Self {
+            playback,
+            session,
+            settings,
+            io: io.clone(),
+            rows,
+            play: None,
+            active: PlaySession::default(),
+            started: SystemTime::now(),
+            heard: Heard::default(),
+            was_muted: Vec::new(),
+            position: Duration::ZERO,
+            length: Duration::ZERO,
+            began: Cause::Listener,
+            left: Cause::Listener,
+            context: None,
+            shuffle: false,
+            told: Instant::now(),
+            reports: None,
+            wiring: Wiring {
+                runtime: io.handle(),
+                backlog: Backlog::new(database),
+                verdicts,
+            },
+            _hearing: hearing,
+            link: None,
+            waiting: None,
+        };
+        scrobbling.rebuild(cx);
+        scrobbling
+    }
+
     pub fn rows(&self) -> &[ScrobbleRow] {
         &self.rows
     }
@@ -906,6 +1000,14 @@ impl Scrobbling {
     /// Clears any unconsumed cross-device handoff (for example if an incoming load is cancelled).
     pub(crate) fn clear_pending_handoff(&mut self) {
         self.active.clear_pending_handoff();
+    }
+
+    /// Drops local scrobble ownership immediately when a remote speaker takes over playback.
+    pub(crate) fn on_remote_takeover(&mut self) {
+        self.active.clear_pending_handoff();
+        if self.active.current().is_some() {
+            self.forget();
+        }
     }
 
     /// Exports the active local play's scrobble progress and canonical credited service slugs for

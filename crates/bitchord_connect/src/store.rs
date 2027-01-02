@@ -213,6 +213,10 @@ impl ConnectStore {
 
     /// Returns deduplicated remembered endpoints (both `manual_addr` and `last_host:last_port`).
     pub fn remembered_endpoints(&self) -> Vec<(String, u16)> {
+        self.endpoints_for(|_| true)
+    }
+
+    pub(crate) fn endpoints_for(&self, include: impl Fn(&str) -> bool) -> Vec<(String, u16)> {
         let mut out: Vec<(String, u16)> = Vec::new();
         let mut push_unique = |host: String, port: u16| {
             if port == 0 || host.is_empty() {
@@ -223,7 +227,7 @@ impl ConnectStore {
             }
         };
 
-        for phone in &self.data.phones {
+        for phone in self.data.phones.iter().filter(|phone| include(&phone.id)) {
             if let Some(manual) = phone.manual_addr.as_deref()
                 && let Ok((host, port)) = parse_endpoint(manual)
             {
@@ -401,6 +405,7 @@ mod tests {
         assert_eq!(reloaded.client_id(), id);
         assert_eq!(reloaded.device_name(), "Living Room PC");
         assert_eq!(reloaded.key_of("phone-1"), Some(key));
+        assert!(reloaded.endpoints_for(|id| id != "phone-1").is_empty());
         assert_eq!(
             reloaded.remembered_endpoints(),
             vec![

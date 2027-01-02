@@ -192,7 +192,10 @@ fn snapshot(
     phone: &ConnectedPhone,
     slug: Option<&str>,
 ) -> Option<(Snapshot, HashMap<String, Track>)> {
-    let state = phone.state.as_ref().filter(|s| s.active)?;
+    let state = phone
+        .state
+        .as_ref()
+        .filter(|s| s.active && !s.independent)?;
     let current = state.track.as_ref()?;
     let (tracks, index) = phone
         .queue
@@ -236,10 +239,14 @@ fn snapshot(
     ))
 }
 
-/// Only an active, sounding phone can claim an idle desktop. Once selected,
-/// it stays selected through pauses until the speaker changes or disconnects.
+/// Only an active, sounding, non-independent phone can claim an idle desktop. Once selected,
+/// it stays selected through pauses until the speaker changes, enters independent mode, or
+/// disconnects.
 pub(super) fn follows(state: &State, selected: bool, busy: bool) -> bool {
-    state.active && state.track.is_some() && (selected || (!busy && state.playing && !state.ended))
+    !state.independent
+        && state.active
+        && state.track.is_some()
+        && (selected || (!busy && state.playing && !state.ended))
 }
 
 #[cfg(test)]
@@ -260,6 +267,27 @@ mod tests {
         assert!(follows(&state, false, false));
         state.active = false;
         assert!(!follows(&state, true, false));
+    }
+
+    #[test]
+    fn independent_phone_never_auto_follows_and_releases_prior_selection() {
+        let mut state = State {
+            active: true,
+            playing: true,
+            independent: true,
+            track: Some(super::super::tests::track("abc_123-XYZ", None)),
+            ..Default::default()
+        };
+        // Even when desktop is idle/paused (`busy = false`) or previously following (`selected = true`).
+        assert!(!follows(&state, false, false));
+        assert!(!follows(&state, true, false));
+        assert!(!follows(&state, true, true));
+
+        // Leaving independent mode restores normal follow rules.
+        state.independent = false;
+        assert!(follows(&state, false, false));
+        assert!(follows(&state, true, false));
+        assert!(!follows(&state, false, true));
     }
 
     #[test]

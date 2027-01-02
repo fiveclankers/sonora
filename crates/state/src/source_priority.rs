@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bitchord_connect::{ConnectTrack, apple_track_id};
+use bitchord_connect::{ConnectTrack, apple_track_id, is_youtube_id};
 use logic::matching::{Here, Proof};
 use music::features::IsrcLookup;
 use music::{Isrc, MusicApi, MusicProvider, PlaybackFactory, SongRef, Track};
@@ -66,7 +66,8 @@ impl PriorityCache {
     }
 
     pub(crate) fn clear_kind(&mut self, kind: &str) {
-        self.sessions.remove(kind);
+        self.sessions
+            .retain(|slug, _| music::credentials::kind(slug) != kind);
         self.matches.retain(|(_, k), _| *k != kind);
         self.failed.retain(|(_, k)| *k != kind);
     }
@@ -80,13 +81,13 @@ impl PriorityCache {
         self.failed.contains(&(original_key.to_owned(), kind))
     }
 
-    fn cached_session(&self, kind: &'static str, expected_slug: &str) -> Option<CachedProvider> {
-        let cached = self.sessions.get(kind)?;
-        (cached.slug == expected_slug && cached.api.alive()).then(|| cached.clone())
+    fn cached_session(&self, slug: &'static str) -> Option<CachedProvider> {
+        let cached = self.sessions.get(slug)?;
+        (cached.slug == slug && cached.api.alive()).then(|| cached.clone())
     }
 
-    fn store_session(&mut self, kind: &'static str, session: CachedProvider) {
-        self.sessions.insert(kind, session);
+    fn store_session(&mut self, slug: &'static str, session: CachedProvider) {
+        self.sessions.insert(slug, session);
     }
 
     fn cached_match(&self, original_key: &str, kind: &'static str) -> Option<Option<Track>> {
@@ -191,6 +192,9 @@ pub(crate) async fn match_on_client(
     if kind == APPLE_SLUG && apple_track_id(raw_id).is_none() {
         return None;
     }
+    if kind == YOUTUBE_SLUG && !is_youtube_id(raw_id) {
+        return None;
+    }
     Some(MatchedHit {
         track: hit.track,
         proof: hit.proof,
@@ -204,8 +208,142 @@ pub(crate) fn remaining_budget(deadline: Instant) -> Option<Duration> {
         .filter(|remaining| !remaining.is_zero())
 }
 
+async fn restore_cached_provider(
+    cache: Option<&Arc<Mutex<PriorityCache>>>,
+    kind: &'static str,
+    provider: &Arc<dyn MusicProvider>,
+    deadline: Instant,
+) -> Option<CachedProvider> {
+    let Some(remaining) = remaining_budget(deadline) else {
+        log::debug!("priority: lookup budget expired before {kind}");
+        return None;
+    };
+    let ready = tokio::time::timeout(remaining, provider_playback_ready(provider))
+        .await
+        .unwrap_or(false);
+    if !ready {
+        log::debug!("priority: skipping {kind} (protected playback unavailable or timed out)");
+        return None;
+    }
+
+    let slug = provider.slug();
+    if let Some(cache) = cache {
+        let guard = cache.lock().await;
+        if let Some(cached) = guard.cached_session(slug) {
+            return Some(cached);
+        }
+    }
+    let Some(remaining) = remaining_budget(deadline) else {
+        log::debug!("priority: lookup budget expired before restoring {kind}");
+        return None;
+    };
+    match tokio::time::timeout(remaining, provider.restore()).await {
+        Ok(Ok(Some(session))) => {
+            let entry = CachedProvider {
+                slug,
+                isrc: session.features.get::<dyn IsrcLookup>(),
+                api: session.api,
+                playback: session.playback,
+            };
+            if let Some(cache) = cache {
+                cache.lock().await.store_session(slug, entry.clone());
+            }
+            Some(entry)
+        }
+        Ok(Ok(None)) => {
+            log::debug!("priority: {kind} ({slug}) has no usable stored session");
+            None
+        }
+        Ok(Err(error)) => {
+            log::debug!("priority: cannot restore {kind} ({slug}) for fallback: {error:#}");
+            None
+        }
+        Err(_) => {
+            log::debug!("priority: timed out restoring {kind} ({slug}) within budget");
+            None
+        }
+    }
+}
+
+/// Resolves an explicit Navidrome track ID across every stored Subsonic account within `deadline`,
+/// preferring direct `api.track(raw_id)` lookup and falling back to conservative metadata/ISRC
+/// matching on those same signed-in Navidrome accounts if the raw ID is absent.
+pub(crate) async fn resolve_navidrome_track_until(
+    cache: Option<&Arc<Mutex<PriorityCache>>>,
+    providers: Vec<Arc<dyn MusicProvider>>,
+    raw_id: &str,
+    song: Option<&SongRef>,
+    deadline: Instant,
+) -> Option<ResolvedAlternative> {
+    let mut restored = Vec::new();
+    for provider in providers {
+        let Some(cached) = restore_cached_provider(cache, SUBSONIC_SLUG, &provider, deadline).await
+        else {
+            continue;
+        };
+        if let Some(remaining) = remaining_budget(deadline)
+            && let Ok(Ok(track)) = tokio::time::timeout(remaining, cached.api.track(raw_id)).await
+            && track.playable
+        {
+            return Some(ResolvedAlternative {
+                kind: SUBSONIC_SLUG,
+                slug: cached.slug,
+                track,
+                api: cached.api,
+                playback: cached.playback,
+            });
+        }
+        restored.push(cached);
+    }
+
+    let song = song?;
+    for cached in restored {
+        let Some(remaining) = remaining_budget(deadline) else {
+            break;
+        };
+        let matched = tokio::time::timeout(
+            remaining,
+            match_on_client(song, SUBSONIC_SLUG, &cached.api, cached.isrc.as_ref()),
+        )
+        .await
+        .ok()
+        .flatten();
+        if let Some(hit) = matched {
+            return Some(ResolvedAlternative {
+                kind: SUBSONIC_SLUG,
+                slug: cached.slug,
+                track: hit.track,
+                api: cached.api,
+                playback: cached.playback,
+            });
+        }
+    }
+    None
+}
+
+/// Conservatively matches `song` onto a stored YouTube provider within `deadline`, returning a
+/// portable 11-character YouTube video ID suitable for `ConnectTrack.fallback_youtube_id`.
+pub(crate) async fn match_youtube_fallback_until(
+    song: &SongRef,
+    provider: Arc<dyn MusicProvider>,
+    deadline: Instant,
+) -> Option<String> {
+    let (api, isrc) = restore_provider_client_until(provider, deadline).await?;
+    let remaining = remaining_budget(deadline)?;
+    let hit = tokio::time::timeout(
+        remaining,
+        match_on_client(song, YOUTUBE_SLUG, &api, isrc.as_ref()),
+    )
+    .await
+    .ok()
+    .flatten()?;
+    let raw_id = hit.track.provider_id()?;
+    is_youtube_id(raw_id).then(|| raw_id.to_owned())
+}
+
 /// Resolves `song` against `candidates` in priority order (`Navidrome > Apple Music AAC`) within
 /// `budget`, returning the first playable match together with its `MusicApi` and `PlaybackFactory`.
+#[cfg(test)]
 pub(crate) async fn resolve_alternative_with_budget(
     cache: Arc<Mutex<PriorityCache>>,
     original_key: String,
@@ -214,7 +352,57 @@ pub(crate) async fn resolve_alternative_with_budget(
     skip_kinds: HashSet<&'static str>,
     budget: Duration,
 ) -> Option<ResolvedAlternative> {
+    resolve_alternative_with_explicit_and_budget(
+        cache,
+        original_key,
+        song,
+        None,
+        candidates,
+        skip_kinds,
+        budget,
+    )
+    .await
+}
+
+/// Like [`resolve_alternative_with_budget`], and when `explicit_navidrome_id` is supplied, probes
+/// every signed-in Subsonic candidate by exact track ID first before falling back to metadata
+/// matching or lower-priority tiers.
+pub(crate) async fn resolve_alternative_with_explicit_and_budget(
+    cache: Arc<Mutex<PriorityCache>>,
+    original_key: String,
+    song: SongRef,
+    explicit_navidrome_id: Option<String>,
+    candidates: Vec<(&'static str, Arc<dyn MusicProvider>)>,
+    skip_kinds: HashSet<&'static str>,
+    budget: Duration,
+) -> Option<ResolvedAlternative> {
     let deadline = Instant::now() + budget;
+    let mut skip_kinds = skip_kinds;
+
+    if let Some(raw_id) = explicit_navidrome_id.as_deref()
+        && !skip_kinds.contains(SUBSONIC_SLUG)
+        && !cache.lock().await.is_failed(&original_key, SUBSONIC_SLUG)
+    {
+        let subsonic_providers: Vec<_> = candidates
+            .iter()
+            .filter(|(kind, _)| *kind == SUBSONIC_SLUG)
+            .map(|(_, provider)| provider.clone())
+            .collect();
+        if !subsonic_providers.is_empty() {
+            if let Some(resolved) = resolve_navidrome_track_until(
+                Some(&cache),
+                subsonic_providers,
+                raw_id,
+                Some(&song),
+                deadline,
+            )
+            .await
+            {
+                return Some(resolved);
+            }
+            skip_kinds.insert(SUBSONIC_SLUG);
+        }
+    }
 
     for (kind, provider) in candidates {
         if skip_kinds.contains(kind) {
@@ -227,63 +415,15 @@ pub(crate) async fn resolve_alternative_with_budget(
         if already_failed {
             continue;
         }
-        let Some(remaining) = remaining_budget(deadline) else {
-            log::debug!("priority: lookup budget expired before {kind}");
-            return None;
-        };
-        let ready = tokio::time::timeout(remaining, provider_playback_ready(&provider))
-            .await
-            .unwrap_or(false);
-        if !ready {
-            log::debug!("priority: skipping {kind} (protected playback unavailable or timed out)");
+        let Some(cached) = restore_cached_provider(Some(&cache), kind, &provider, deadline).await
+        else {
             continue;
-        }
-
-        let slug = provider.slug();
-        let existing_session = {
-            let guard = cache.lock().await;
-            guard.cached_session(kind, slug)
-        };
-        let cached = match existing_session {
-            Some(cached) => cached,
-            None => {
-                let Some(remaining) = remaining_budget(deadline) else {
-                    log::debug!("priority: lookup budget expired before restoring {kind}");
-                    return None;
-                };
-                match tokio::time::timeout(remaining, provider.restore()).await {
-                    Ok(Ok(Some(session))) => {
-                        let entry = CachedProvider {
-                            slug,
-                            isrc: session.features.get::<dyn IsrcLookup>(),
-                            api: session.api,
-                            playback: session.playback,
-                        };
-                        {
-                            let mut guard = cache.lock().await;
-                            guard.store_session(kind, entry.clone());
-                        }
-                        entry
-                    }
-                    Ok(Ok(None)) => {
-                        log::debug!("priority: {kind} has no usable stored session");
-                        continue;
-                    }
-                    Ok(Err(error)) => {
-                        log::debug!("priority: cannot restore {kind} for fallback: {error:#}");
-                        continue;
-                    }
-                    Err(_) => {
-                        log::debug!("priority: timed out restoring {kind} within budget");
-                        return None;
-                    }
-                }
-            }
         };
 
+        let cache_key = format!("{original_key}@{}", cached.slug);
         let cached_hit = {
             let guard = cache.lock().await;
-            guard.cached_match(&original_key, kind)
+            guard.cached_match(&cache_key, kind)
         };
         if let Some(cached_hit) = cached_hit {
             if let Some(track) = cached_hit {
@@ -320,7 +460,7 @@ pub(crate) async fn resolve_alternative_with_budget(
         let track = matched.as_ref().map(|hit| hit.track.clone());
         {
             let mut guard = cache.lock().await;
-            guard.store_match(original_key.clone(), kind, track);
+            guard.store_match(cache_key, kind, track);
         }
         if let Some(hit) = matched {
             log::info!(
@@ -346,13 +486,15 @@ pub(crate) async fn resolve_alternative(
     cache: Arc<Mutex<PriorityCache>>,
     original_key: String,
     song: SongRef,
+    explicit_navidrome_id: Option<String>,
     candidates: Vec<(&'static str, Arc<dyn MusicProvider>)>,
     skip_kinds: HashSet<&'static str>,
 ) -> Option<ResolvedAlternative> {
-    resolve_alternative_with_budget(
+    resolve_alternative_with_explicit_and_budget(
         cache,
         original_key,
         song,
+        explicit_navidrome_id,
         candidates,
         skip_kinds,
         PRIORITY_LOOKUP_BUDGET,

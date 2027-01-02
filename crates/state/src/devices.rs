@@ -357,6 +357,8 @@ impl Devices {
         connect: &Entity<crate::BitChordConnect>,
         cx: &mut Context<Self>,
     ) {
+        let this = cx.weak_entity();
+        connect.update(cx, |connect, _| connect.set_devices(this));
         cx.observe(connect, |this, connect, cx| {
             let next = connect.read(cx).phone_playback(cx);
             if this.phone.is_none() && next.is_none() {
@@ -367,6 +369,14 @@ impl Devices {
             this.redraw(cx);
         })
         .detach();
+    }
+
+    /// Drops the active phone speaker synchronously before local handoff playback starts so
+    /// scrobble ownership and handoff staging immediately see desktop as the playback owner
+    /// without re-entering `Playback`.
+    pub(crate) fn clear_phone_quietly(&mut self) {
+        self.phone = None;
+        self.ticking = None;
     }
 
     fn shown_device(&self) -> Option<&Elsewhere> {

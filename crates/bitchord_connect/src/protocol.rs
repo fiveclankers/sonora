@@ -95,6 +95,10 @@ fn default_alignment() -> String {
     "start".to_string()
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t")]
 pub enum ConnectMessage {
@@ -111,7 +115,7 @@ pub enum ConnectMessage {
     #[serde(rename = "pong")]
     Pong(Pong),
     #[serde(rename = "state")]
-    State(State),
+    State(Box<State>),
     #[serde(rename = "queue")]
     Queue(Queue),
     #[serde(rename = "load")]
@@ -252,6 +256,20 @@ pub struct State {
     pub rate: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrobble: Option<ScrobbleHandoff>,
+    /// Actual readable playback source provider name (e.g. `"Navidrome"`, `"YouTube"`,
+    /// `"Apple Music"`), or `None` when idle or unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Proven current decoder format/codec (e.g. `"FLAC · 24-bit · 96 kHz"`), or `None` when
+    /// unknown or not yet decoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    /// When `true`, this peer is playing independently and must not be auto-followed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub independent: bool,
+    /// Accept a track-specific request to prepare a transfer back to Aria.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_request_transfer: bool,
 }
 
 impl Default for State {
@@ -269,6 +287,10 @@ impl Default for State {
             shuffle: false,
             rate: 1.0,
             scrobble: None,
+            source: None,
+            quality: None,
+            independent: false,
+            can_request_transfer: false,
         }
     }
 }
@@ -553,7 +575,7 @@ mod tests {
             }),
             ConnectMessage::Ping(Ping { at: 1234 }),
             ConnectMessage::Pong(Pong { at: 1234 }),
-            ConnectMessage::State(State {
+            ConnectMessage::State(Box::new(State {
                 active: true,
                 playing: true,
                 track: Some(sample_track.clone()),
@@ -564,7 +586,7 @@ mod tests {
                 shuffle: true,
                 rate: 1.0,
                 ..State::default()
-            }),
+            })),
             ConnectMessage::Queue(Queue {
                 edit: false,
                 tracks: vec![sample_track.clone()],
@@ -669,12 +691,8 @@ mod tests {
         .unwrap();
         assert!(matches!(
             state_parsed,
-            ConnectMessage::State(State {
-                active: true,
-                playing: false,
-                scrobble: None,
-                ..
-            })
+            ConnectMessage::State(ref state)
+                if state.active && !state.playing && state.scrobble.is_none()
         ));
     }
 
@@ -694,7 +712,7 @@ mod tests {
                 .contains("scrobble")
         );
 
-        let state_with_scrobble = ConnectMessage::State(State {
+        let state_with_scrobble = ConnectMessage::State(Box::new(State {
             active: true,
             playing: true,
             scrobble: Some(ScrobbleHandoff {
@@ -703,10 +721,59 @@ mod tests {
                 credited: vec!["lastfm".into(), "navidrome".into()],
             }),
             ..State::default()
-        });
+        }));
         let encoded = serde_json::to_string(&state_with_scrobble).unwrap();
         assert!(encoded.contains(r#""scrobble":{"listenedMs":72000,"startedAtMs":1700000000000,"credited":["lastfm","navidrome"]}"#));
         let decoded: ConnectMessage = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, state_with_scrobble);
+    }
+
+    #[test]
+    fn state_source_quality_and_independent_are_optional_and_backward_compatible() {
+        // Legacy state without source, quality, or independent deserializes with safe defaults.
+        let legacy: ConnectMessage = serde_json::from_str(
+            r#"{"t":"state","active":true,"playing":true,"positionMs":12000,"durationMs":240000}"#,
+        )
+        .unwrap();
+        let ConnectMessage::State(legacy_state) = &legacy else {
+            panic!("expected state");
+        };
+        assert_eq!(legacy_state.source, None);
+        assert_eq!(legacy_state.quality, None);
+        assert!(!legacy_state.independent);
+        let reencoded = serde_json::to_string(&legacy).unwrap();
+        assert!(!reencoded.contains("\"source\""));
+        assert!(!reencoded.contains("\"quality\""));
+        assert!(!reencoded.contains("\"independent\""));
+
+        // Explicit nulls for source/quality deserialize as None.
+        let null_fields: ConnectMessage = serde_json::from_str(
+            r#"{"t":"state","active":true,"playing":true,"source":null,"quality":null,"independent":false}"#,
+        )
+        .unwrap();
+        let ConnectMessage::State(null_state) = null_fields else {
+            panic!("expected state");
+        };
+        assert_eq!(null_state.source, None);
+        assert_eq!(null_state.quality, None);
+        assert!(!null_state.independent);
+
+        // Populated top-level camelCase fields round-trip cleanly.
+        let rich = ConnectMessage::State(Box::new(State {
+            active: true,
+            playing: true,
+            position_ms: 30_000,
+            duration_ms: 210_000,
+            source: Some("Navidrome".into()),
+            quality: Some("FLAC · 24-bit · 96 kHz".into()),
+            independent: true,
+            ..State::default()
+        }));
+        let encoded = serde_json::to_string(&rich).unwrap();
+        assert!(encoded.contains(r#""source":"Navidrome""#));
+        assert!(encoded.contains(r#""quality":"FLAC · 24-bit · 96 kHz""#));
+        assert!(encoded.contains(r#""independent":true"#));
+        let decoded: ConnectMessage = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, rich);
     }
 }

@@ -12,25 +12,36 @@ mod phone;
 use crate::playback::ActiveOverride;
 use crate::queue::Reach;
 use crate::source_priority::{
-    APPLE_SLUG, SUBSONIC_SLUG, YOUTUBE_SLUG, match_on_client, provider_playback_ready,
-    remaining_budget, restore_provider_client_until, song_ref_for_connect_track,
+    APPLE_SLUG, ResolvedAlternative, SUBSONIC_SLUG, YOUTUBE_SLUG, match_on_client,
+    match_youtube_fallback_until, provider_playback_ready, remaining_budget,
+    resolve_navidrome_track_until, restore_provider_client_until, song_ref_for_connect_track,
+    song_ref_for_track,
 };
-use gpui::{App, Context, Entity, Task};
+use gpui::{App, Context, Entity, Task, WeakEntity};
 use music::connect::QueuedTrack;
 use music::connect::Repeat;
 use music::features::IsrcLookup;
-use music::{Isrc, MusicApi, Track, TrackId};
+use music::{Encoding, Isrc, MusicApi, Track, TrackId, TrackSignal};
 pub(crate) use phone::PhonePlayback;
 
 use crate::{
-    AppSettings, Io, Outcome, Playback, PlaybackState, Queue, Scrobbling, Session, SessionState,
-    Shelf, Toasts,
+    AppSettings, Devices, Io, Outcome, Playback, PlaybackState, Queue, Scrobbling, Session,
+    SessionState, Shelf, Toasts,
 };
 
 /// Interval between outbound playback position updates while playing and a phone is connected.
 const TICK: Duration = Duration::from_millis(500);
+/// Minimum spacing between a `PositionTick`-driven publish and a fallback timer tick so we avoid
+/// duplicate back-to-back state frames while preserving at-least-500ms updates.
+const MIN_TICK_PUBLISH_GAP: Duration = Duration::from_millis(200);
 /// Tight aggregate budget for Connect-level Apple matching (Aria enforces a 12s handoff timeout).
 const CONNECT_APPLE_MATCH_BUDGET: Duration = Duration::from_millis(3000);
+/// Bounded budget for attaching YouTube fallback / ISRC metadata when transferring an Apple Music
+/// desktop track to Aria.
+const TRANSFER_FALLBACK_BUDGET: Duration = Duration::from_millis(2500);
+/// How long an outbound desktop -> phone transfer waits for the phone to confirm playback before
+/// timing out and leaving PC playback untouched.
+const OUTBOUND_TRANSFER_TIMEOUT: Duration = Duration::from_secs(12);
 /// Maximum time `resolve_handoff_tracks` may wait on `client.track(id)` so desktop cannot start
 /// playing late after the phone's 12s handoff timeout has elapsed.
 const HANDOFF_TRACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -124,13 +135,77 @@ type PortableQueue = (Vec<ConnectTrack>, i32, Vec<(String, String)>);
 
 struct PendingLoad {
     target_slug: &'static str,
+    target_account_slug: Option<&'static str>,
     target_name: &'static str,
     peer_id: Option<String>,
     load: Load,
     fallbacks: HashMap<String, String>,
     matched_origins: HashMap<String, String>,
     tried_apple_match: bool,
+    resolved_track: Option<Track>,
     started_at: Instant,
+}
+
+/// Outbound desktop -> phone (or phone -> phone) transfer waiting for the target phone to
+/// confirm playback so local desktop playback stays uninterrupted if the phone cannot accept it.
+struct PendingOutboundTransfer {
+    generation: u64,
+    peer_id: String,
+    previous_remote: Option<String>,
+    origin_track_id: Option<TrackId>,
+    expected_track: ConnectTrack,
+    expected_playing: bool,
+    _timeout: Task<()>,
+}
+
+impl PendingOutboundTransfer {
+    fn confirmed_by(
+        &self,
+        state: &WireState,
+        fallbacks: &HashMap<String, String>,
+        origins: &HashMap<String, String>,
+    ) -> bool {
+        if state.independent || !state.active || state.ended || state.buffering {
+            return false;
+        }
+        if self.expected_playing && !state.playing {
+            return false;
+        }
+        state
+            .track
+            .as_ref()
+            .is_some_and(|incoming| self.matches_track(incoming, fallbacks, origins))
+    }
+
+    fn matches_track(
+        &self,
+        incoming: &ConnectTrack,
+        fallbacks: &HashMap<String, String>,
+        origins: &HashMap<String, String>,
+    ) -> bool {
+        if wire_id_matches(&incoming.id, &self.expected_track.id, fallbacks, origins) {
+            return true;
+        }
+        if let Some(in_fb) = valid_youtube_fallback(incoming)
+            && (in_fb == self.expected_track.id
+                || valid_youtube_fallback(&self.expected_track) == Some(in_fb))
+        {
+            return true;
+        }
+        if let Some(want_fb) = valid_youtube_fallback(&self.expected_track)
+            && incoming.id == want_fb
+        {
+            return true;
+        }
+        if let (Some(want_isrc), Some(got_isrc)) = (
+            self.expected_track.isrc.as_deref().and_then(Isrc::read),
+            incoming.isrc.as_deref().and_then(Isrc::read),
+        ) && want_isrc == got_isrc
+        {
+            return true;
+        }
+        normalized_track_identity_matches(incoming, &self.expected_track)
+    }
 }
 
 /// Placeholder entry retained in Sonora's Apple queue for a non-Apple Connect neighbor row so
@@ -162,6 +237,7 @@ pub struct BitChordConnect {
     queue: Entity<Queue>,
     settings: Entity<AppSettings>,
     scrobbling: Option<Entity<Scrobbling>>,
+    devices: Option<WeakEntity<Devices>>,
     io: Io,
     connected_peers: Vec<ConnectedPhone>,
     paired_phones: Vec<PairedPhone>,
@@ -170,6 +246,11 @@ pub struct BitChordConnect {
     remote_peer: Option<String>,
     /// Recover a paused speaker after a brief network loss.
     disconnected_speaker: Option<String>,
+    /// Outbound transfer waiting for the phone to accept before pausing desktop playback.
+    pending_transfer: Option<PendingOutboundTransfer>,
+    /// Async fallback metadata lookup running before sending an outbound transfer `Load`.
+    transfer_prepare: Option<ActiveLoad>,
+    transfer_generation: u64,
     last_error: Option<String>,
     panel_open: bool,
     /// `(queue_uid, wire_id)` entries matching the last `Queue` sent to phones.
@@ -184,6 +265,10 @@ pub struct BitChordConnect {
     last_queue_sig: Option<(u64, Option<&'static str>, Option<String>)>,
     /// Load waiting for a provider switch to finish settling.
     pending_load: Option<PendingLoad>,
+    /// True during the single deferred turn between `Session::signed_in` and starting a
+    /// pre-resolved handoff so `Playback` finishes `start_engine` + `adopt` first and stale
+    /// adopted tracks are never published.
+    settling_handoff: bool,
     /// Active async task resolving tracks for an incoming handoff.
     load_task: Option<ActiveLoad>,
     load_generation: u64,
@@ -195,6 +280,8 @@ pub struct BitChordConnect {
     /// Bounded background task upgrading preserved Apple queue placeholders closest-first.
     bg_match_task: Option<ActiveLoad>,
     bg_match_generation: u64,
+    /// Timestamp of the last outbound desktop `State` frame so timer ticks stay deduplicated.
+    last_state_published: Option<Instant>,
     /// Periodic position publisher active while playing with at least one connected phone.
     ticker: Option<Task<()>>,
     _events: Option<Task<()>>,
@@ -256,9 +343,29 @@ impl BitChordConnect {
         };
 
         cx.observe(&playback, |this, _, cx| {
+            if let Some(pending) = &this.pending_transfer
+                && pending.previous_remote.is_none()
+                && pending.origin_track_id.is_some()
+                && this.playback.read(cx).track().and_then(|t| t.id.clone())
+                    != pending.origin_track_id
+            {
+                this.cancel_pending_transfer();
+            }
             this.sync_ticker(cx);
-            if this.any_connected() && this.remote_peer.is_none() {
+            if this.any_connected() && this.remote_peer.is_none() && !this.handoff_in_flight() {
                 this.publish_queue(false, cx);
+                this.publish_state(cx);
+            }
+        })
+        .detach();
+
+        let ticks = playback.read(cx).ticks().clone();
+        cx.observe(&ticks, |this, _, cx| {
+            if this.any_connected()
+                && this.remote_peer.is_none()
+                && !this.handoff_in_flight()
+                && this.playback.read(cx).track().is_some()
+            {
                 this.publish_state(cx);
             }
         })
@@ -266,7 +373,7 @@ impl BitChordConnect {
 
         cx.observe(&queue, |this, _, cx| {
             this.refresh_apple_window(cx);
-            if this.any_connected() && this.remote_peer.is_none() {
+            if this.any_connected() && this.remote_peer.is_none() && !this.handoff_in_flight() {
                 this.publish_queue(false, cx);
                 this.publish_state(cx);
             }
@@ -275,7 +382,7 @@ impl BitChordConnect {
 
         cx.observe(&session, |this, _, cx| {
             this.settle_pending_load(cx);
-            if this.any_connected() && this.remote_peer.is_none() {
+            if this.any_connected() && this.remote_peer.is_none() && !this.handoff_in_flight() {
                 this.publish_queue(true, cx);
                 this.publish_state(cx);
             }
@@ -289,6 +396,7 @@ impl BitChordConnect {
             queue,
             settings,
             scrobbling: None,
+            devices: None,
             io,
             connected_peers: Vec::new(),
             paired_phones: Vec::new(),
@@ -296,6 +404,9 @@ impl BitChordConnect {
             pairing_code: None,
             remote_peer: None,
             disconnected_speaker: None,
+            pending_transfer: None,
+            transfer_prepare: None,
+            transfer_generation: 0,
             last_error,
             panel_open: false,
             last_queue_uids: Vec::new(),
@@ -303,6 +414,7 @@ impl BitChordConnect {
             matched_origin_ids: HashMap::new(),
             last_queue_sig: None,
             pending_load: None,
+            settling_handoff: false,
             load_task: None,
             load_generation: 0,
             handoff_started: Instant::now(),
@@ -310,9 +422,16 @@ impl BitChordConnect {
             apple_slots: HashMap::new(),
             bg_match_task: None,
             bg_match_generation: 0,
+            last_state_published: None,
             ticker: None,
             _events: events,
         }
+    }
+
+    /// Registers `Devices` so local handoffs clear remote phone ownership synchronously before
+    /// staging scrobble handoffs and starting local playback.
+    pub(crate) fn set_devices(&mut self, devices: WeakEntity<Devices>) {
+        self.devices = Some(devices);
     }
 
     /// Connects `Scrobbling` so transfers and take-backs exchange scrobble handoff progress,
@@ -323,12 +442,62 @@ impl BitChordConnect {
         cx: &mut Context<Self>,
     ) {
         cx.observe(&scrobbling, |this, _, cx| {
-            if this.any_connected() && this.remote_peer.is_none() {
+            if this.any_connected() && this.remote_peer.is_none() && !this.handoff_in_flight() {
                 this.publish_state(cx);
             }
         })
         .detach();
         self.scrobbling = Some(scrobbling);
+    }
+
+    fn handoff_in_flight(&self) -> bool {
+        self.pending_load.is_some() || self.settling_handoff || self.load_task.is_some()
+    }
+
+    fn clear_devices_phone(&self, cx: &mut App) {
+        if let Some(devices) = self.devices.as_ref().and_then(|d| d.upgrade()) {
+            devices.update(cx, |devices, _| devices.clear_phone_quietly());
+        }
+    }
+
+    fn notify_scrobbling_remote_takeover(&self, cx: &mut App) {
+        if let Some(scrobbling) = &self.scrobbling {
+            scrobbling.update(cx, |scrobbling, _| scrobbling.on_remote_takeover());
+        }
+    }
+
+    fn cancel_pending_transfer(&mut self) {
+        self.transfer_generation = self.transfer_generation.wrapping_add(1);
+        self.pending_transfer = None;
+        self.transfer_prepare = None;
+    }
+
+    fn cancel_transfers_for_peer(&mut self, peer_id: &str) {
+        if self
+            .pending_transfer
+            .as_ref()
+            .is_some_and(|pending| pending.peer_id == peer_id)
+            || self
+                .transfer_prepare
+                .as_ref()
+                .is_some_and(|active| active.peer_id.as_deref() == Some(peer_id))
+        {
+            self.cancel_pending_transfer();
+        }
+    }
+
+    fn peer_name(&self, peer_id: &str) -> String {
+        self.connected_peers
+            .iter()
+            .find(|peer| peer.id == peer_id)
+            .map(|peer| peer.name.clone())
+            .or_else(|| {
+                self.paired_phones
+                    .iter()
+                    .find(|phone| phone.id == peer_id)
+                    .map(|phone| phone.name.clone())
+            })
+            .unwrap_or_else(|| "Phone".to_owned())
     }
 
     pub fn connected_peers(&self) -> &[ConnectedPhone] {
@@ -439,18 +608,320 @@ impl BitChordConnect {
         }
         if self.remote_peer.as_deref() == Some(peer_id.as_str()) {
             self.remote_peer = None;
+            self.clear_devices_phone(cx);
         }
         if self.disconnected_speaker.as_ref() == Some(&peer_id) {
             self.disconnected_speaker = None;
         }
         self.cancel_loads_for_peer(&peer_id);
+        self.cancel_transfers_for_peer(&peer_id);
         self.connected_peers.retain(|peer| peer.id != peer_id);
         self.sync_ticker(cx);
         cx.notify();
     }
 
-    /// Exports the current portable queue and hands playback off to `peer_id`.
+    /// Exports the current portable queue and requests playback handoff to `peer_id`.
+    ///
+    /// When transferring an Apple Music desktop track that lacks a YouTube fallback ID, Sonora
+    /// attaches fallback metadata within a bounded budget while desktop playback keeps running.
+    /// Desktop playback is paused and remote ownership switches only after `peer_id` confirms
+    /// playback, preserving desktop audio if the phone rejects or cannot play the track.
     pub fn transfer_to_phone(&mut self, peer_id: String, cx: &mut Context<Self>) {
+        if self.handle.is_none() {
+            return;
+        }
+        if !self.is_connected(&peer_id) {
+            Toasts::show(Outcome::Failed, "toast-bitchord-not-connected", cx);
+            return;
+        }
+        let previous = self.remote_peer.clone();
+        if previous.as_deref() == Some(peer_id.as_str()) {
+            return;
+        }
+        self.cancel_pending_transfer();
+
+        if let Some(old_id) = previous {
+            let Some(load) = self.resume_load(&old_id) else {
+                Toasts::show(Outcome::Warning, "toast-bitchord-no-portable-track", cx);
+                return;
+            };
+            self.dispatch_outbound_transfer(peer_id, Some(old_id), load, cx);
+            return;
+        }
+
+        let offline = self.settings.read(cx).offline_mode();
+        if let Some((tracks, index, _)) = self.build_portable_queue(cx) {
+            let current_wire = tracks[index as usize].clone();
+            let raw_apple_id = parse_apple_id(&current_wire.id).map(str::to_owned);
+            let needs_yt_fallback =
+                raw_apple_id.is_some() && valid_youtube_fallback(&current_wire).is_none();
+            let needs_apple_meta = raw_apple_id.is_some()
+                && (current_wire.isrc.is_none()
+                    || current_wire.album.is_none()
+                    || current_wire.duration_ms.unwrap_or(0) <= 0);
+            let (yt_provider, apple_client) = {
+                let session = self.session.read(cx);
+                let yt = (!offline && needs_yt_fallback)
+                    .then(|| session.stored_provider(YOUTUBE_SLUG))
+                    .flatten();
+                let apple = (!offline && needs_apple_meta && settled_on(session, APPLE_SLUG))
+                    .then(|| session.client())
+                    .flatten();
+                (yt, apple)
+            };
+            if yt_provider.is_some() || apple_client.is_some() {
+                let expected_track_id = self.playback.read(cx).track().and_then(|t| t.id.clone());
+                self.prepare_apple_transfer_fallback(
+                    peer_id,
+                    current_wire,
+                    raw_apple_id,
+                    expected_track_id,
+                    yt_provider,
+                    apple_client,
+                    cx,
+                );
+                return;
+            }
+            let load = self.snapshot_desktop_load(tracks, index, cx);
+            self.dispatch_outbound_transfer(peer_id, None, load, cx);
+            return;
+        }
+
+        // Non-portable track (for example an Apple Music personal library upload `i.*`): attempt
+        // a bounded conservative YouTube lookup before giving up, preserving PC playback either way.
+        let current = self.playback.read(cx).track().cloned();
+        let yt_provider = (!offline)
+            .then(|| self.session.read(cx).stored_provider(YOUTUBE_SLUG))
+            .flatten();
+        if let (Some(track), Some(yt_provider)) = (current, yt_provider)
+            && let Some(song) = song_ref_for_track(&track)
+        {
+            self.prepare_non_portable_transfer_fallback(peer_id, track, song, yt_provider, cx);
+            return;
+        }
+
+        Toasts::show(Outcome::Warning, "toast-bitchord-no-portable-track", cx);
+    }
+
+    fn snapshot_desktop_load(&self, tracks: Vec<ConnectTrack>, index: i32, cx: &App) -> Load {
+        let playback = self.playback.read(cx);
+        let scrobble = self
+            .scrobbling
+            .as_ref()
+            .and_then(|s| s.read(cx).export_handoff(cx));
+        Load {
+            tracks,
+            index,
+            position_ms: playback.live_position().as_millis() as i64,
+            playing: is_playing_or_starting(playback),
+            repeat: repeat_to_wire(playback.repeat(cx)).to_owned(),
+            shuffle: self.queue.read(cx).shuffle(),
+            scrobble,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_apple_transfer_fallback(
+        &mut self,
+        peer_id: String,
+        mut current_wire: ConnectTrack,
+        raw_apple_id: Option<String>,
+        expected_track_id: Option<TrackId>,
+        yt_provider: Option<Arc<dyn music::MusicProvider>>,
+        apple_client: Option<Arc<dyn MusicApi>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.transfer_generation = self.transfer_generation.wrapping_add(1);
+        let generation = self.transfer_generation;
+        let task_peer = Some(peer_id.clone());
+
+        let handle = self.io.spawn(async move {
+            let deadline = Instant::now() + TRANSFER_FALLBACK_BUDGET;
+            let mut enriched_isrc = current_wire.isrc.clone();
+            let mut enriched_album = current_wire.album.clone();
+            let mut enriched_duration_ms = current_wire.duration_ms;
+            let mut enriched_thumb = current_wire.thumbnail.clone();
+
+            if let (Some(client), Some(raw_id)) = (apple_client, raw_apple_id.as_deref())
+                && let Some(remaining) = remaining_budget(deadline)
+                && let Ok(Ok(full)) = tokio::time::timeout(remaining, client.track(raw_id)).await
+            {
+                if enriched_isrc.is_none() {
+                    enriched_isrc = full
+                        .meta
+                        .isrc
+                        .as_deref()
+                        .and_then(Isrc::read)
+                        .map(String::from);
+                }
+                if enriched_album.is_none() && !full.album.is_empty() {
+                    enriched_album = Some(full.album.to_string());
+                }
+                if enriched_duration_ms.unwrap_or(0) <= 0 && !full.duration.is_zero() {
+                    enriched_duration_ms = Some(full.duration.as_millis() as i64);
+                }
+                if enriched_thumb.is_none() {
+                    enriched_thumb = full.cover.as_deref().map(str::to_owned);
+                }
+            }
+            current_wire.isrc = enriched_isrc.clone();
+            current_wire.album = enriched_album.clone();
+            current_wire.duration_ms = enriched_duration_ms;
+            current_wire.thumbnail = enriched_thumb.clone();
+
+            let yt_fallback = match (yt_provider, song_ref_for_connect_track(&current_wire)) {
+                (Some(provider), Some(song)) => {
+                    match_youtube_fallback_until(&song, provider, deadline).await
+                }
+                _ => None,
+            };
+            (
+                yt_fallback,
+                enriched_isrc,
+                enriched_album,
+                enriched_duration_ms,
+                enriched_thumb,
+            )
+        });
+        let abort = handle.abort_handle();
+        let task = cx.spawn(async move |this, cx| {
+            let enriched = handle.await.ok();
+            this.update(cx, |this, cx| {
+                if this.transfer_generation != generation {
+                    return;
+                }
+                this.transfer_prepare = None;
+                if !this.is_connected(&peer_id) || this.remote_peer.is_some() {
+                    return;
+                }
+                if expected_track_id.is_some()
+                    && this.playback.read(cx).track().and_then(|t| t.id.clone())
+                        != expected_track_id
+                {
+                    return;
+                }
+                let Some((mut tracks, index, _)) = this.build_portable_queue(cx) else {
+                    Toasts::show(Outcome::Warning, "toast-bitchord-no-portable-track", cx);
+                    return;
+                };
+                if let Some((yt_fb, isrc, album, duration_ms, thumb)) = enriched
+                    && let Some(target) = tracks.get_mut(index as usize)
+                {
+                    if let Some(yt_id) = yt_fb {
+                        this.fallback_youtube_ids
+                            .insert(target.id.clone(), yt_id.clone());
+                        target.fallback_youtube_id = Some(yt_id);
+                    }
+                    if target.isrc.is_none() {
+                        target.isrc = isrc;
+                    }
+                    if target.album.is_none() {
+                        target.album = album;
+                    }
+                    if target.duration_ms.unwrap_or(0) <= 0 {
+                        target.duration_ms = duration_ms;
+                    }
+                    if target.thumbnail.is_none() {
+                        target.thumbnail = thumb;
+                    }
+                }
+                let load = this.snapshot_desktop_load(tracks, index, cx);
+                this.dispatch_outbound_transfer(peer_id, None, load, cx);
+            })
+            .ok();
+        });
+        self.transfer_prepare = Some(ActiveLoad {
+            peer_id: task_peer,
+            _task: task,
+            abort,
+        });
+    }
+
+    fn prepare_non_portable_transfer_fallback(
+        &mut self,
+        peer_id: String,
+        track: Track,
+        song: music::SongRef,
+        yt_provider: Arc<dyn music::MusicProvider>,
+        cx: &mut Context<Self>,
+    ) {
+        self.transfer_generation = self.transfer_generation.wrapping_add(1);
+        let generation = self.transfer_generation;
+        let expected_track_id = track.id.clone();
+        let task_peer = Some(peer_id.clone());
+
+        let handle = self.io.spawn(async move {
+            let deadline = Instant::now() + TRANSFER_FALLBACK_BUDGET;
+            match_youtube_fallback_until(&song, yt_provider, deadline).await
+        });
+        let abort = handle.abort_handle();
+        let task = cx.spawn(async move |this, cx| {
+            let yt_id = handle.await.ok().flatten();
+            this.update(cx, |this, cx| {
+                if this.transfer_generation != generation {
+                    return;
+                }
+                this.transfer_prepare = None;
+                if !this.is_connected(&peer_id) || this.remote_peer.is_some() {
+                    return;
+                }
+                if expected_track_id.is_some()
+                    && this.playback.read(cx).track().and_then(|t| t.id.clone())
+                        != expected_track_id
+                {
+                    return;
+                }
+                let Some(yt_id) = yt_id else {
+                    Toasts::show(Outcome::Warning, "toast-bitchord-no-portable-track", cx);
+                    return;
+                };
+                let session = this.session.read(cx);
+                let fallback_track = ConnectTrack {
+                    id: yt_id,
+                    title: track.name.clone(),
+                    artist: track.artists.to_string(),
+                    artist_id: None,
+                    album: (!track.album.is_empty()).then(|| track.album.to_string()),
+                    album_id: None,
+                    duration_ms: (!track.duration.is_zero())
+                        .then_some(track.duration.as_millis() as i64),
+                    thumbnail: track
+                        .cover
+                        .as_deref()
+                        .filter(|_| {
+                            !track.id.as_ref().is_some_and(TrackId::is_local)
+                                && session.public_art()
+                        })
+                        .map(str::to_owned),
+                    explicit: track.explicit,
+                    video: false,
+                    fallback_youtube_id: None,
+                    isrc: track
+                        .meta
+                        .isrc
+                        .as_deref()
+                        .and_then(Isrc::read)
+                        .map(String::from),
+                };
+                let load = this.snapshot_desktop_load(vec![fallback_track], 0, cx);
+                this.dispatch_outbound_transfer(peer_id, None, load, cx);
+            })
+            .ok();
+        });
+        self.transfer_prepare = Some(ActiveLoad {
+            peer_id: task_peer,
+            _task: task,
+            abort,
+        });
+    }
+
+    fn dispatch_outbound_transfer(
+        &mut self,
+        peer_id: String,
+        previous_remote: Option<String>,
+        load: Load,
+        cx: &mut Context<Self>,
+    ) {
         let Some(handle) = self.handle.clone() else {
             return;
         };
@@ -458,69 +929,56 @@ impl BitChordConnect {
             Toasts::show(Outcome::Failed, "toast-bitchord-not-connected", cx);
             return;
         }
-        let previous = self.remote_peer.clone();
-        let load = if let Some(id) = &previous {
-            self.resume_load(id)
-        } else {
-            self.build_portable_queue(cx).map(|(tracks, index, _)| {
-                let playback = self.playback.read(cx);
-                let scrobble = self
-                    .scrobbling
-                    .as_ref()
-                    .and_then(|s| s.read(cx).export_handoff(cx));
-                Load {
-                    tracks,
-                    index,
-                    position_ms: playback.live_position().as_millis() as i64,
-                    playing: is_playing_or_starting(playback),
-                    repeat: repeat_to_wire(playback.repeat(cx)).to_owned(),
-                    shuffle: self.queue.read(cx).shuffle(),
-                    scrobble,
-                }
-            })
-        };
-        let Some(load) = load else {
+        let Some(expected_track) = load.tracks.get(load.index as usize).cloned() else {
             Toasts::show(Outcome::Warning, "toast-bitchord-no-portable-track", cx);
             return;
         };
-        if let Some(old) = previous {
-            if old == peer_id {
-                return;
-            }
-            handle.send_release(old, Release { stop: true });
-        } else {
-            self.playback
-                .update(cx, |p, cx| p.locally(cx, |p, cx| p.pause(cx)));
+        if let Some(yt_id) = valid_youtube_fallback(&expected_track) {
+            self.fallback_youtube_ids
+                .entry(expected_track.id.clone())
+                .or_insert_with(|| yt_id.to_owned());
         }
-        // Steer immediately, even before Android's controller has woken up.
-        if let Some(peer) = self.connected_peers.iter_mut().find(|p| p.id == peer_id) {
-            let track = load.tracks.get(load.index as usize).cloned();
-            peer.state = Some(WireState {
-                active: true,
-                playing: load.playing,
-                buffering: true,
-                duration_ms: track
+
+        self.transfer_generation = self.transfer_generation.wrapping_add(1);
+        let generation = self.transfer_generation;
+        let timeout_peer = peer_id.clone();
+        let timeout = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(OUTBOUND_TRANSFER_TIMEOUT)
+                .await;
+            this.update(cx, |this, cx| {
+                if this
+                    .pending_transfer
                     .as_ref()
-                    .and_then(|t| t.duration_ms)
-                    .unwrap_or_default(),
-                volume: peer.state.as_ref().map_or(1., |s| s.volume),
-                track,
-                position_ms: load.position_ms,
-                repeat: load.repeat.clone(),
-                shuffle: load.shuffle,
-                ..WireState::default()
-            });
-            peer.state_at = Some(Instant::now());
-            peer.queue = Some(WireQueue {
-                tracks: load.tracks.clone(),
-                index: load.index,
-                edit: false,
-            });
-        }
+                    .is_some_and(|pending| pending.generation == generation)
+                {
+                    this.pending_transfer = None;
+                    let name = this.peer_name(&timeout_peer);
+                    log::warn!(
+                        "bitchord: outbound transfer to {name} timed out; keeping desktop playback"
+                    );
+                    this.last_error = Some(format!("{name} did not accept the playback handoff"));
+                    Toasts::about(Outcome::Failed, "toast-bitchord-transfer-failed", name, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+
+        let origin_track_id = previous_remote
+            .is_none()
+            .then(|| self.playback.read(cx).track().and_then(|t| t.id.clone()))
+            .flatten();
+        self.pending_transfer = Some(PendingOutboundTransfer {
+            generation,
+            peer_id: peer_id.clone(),
+            previous_remote,
+            origin_track_id,
+            expected_track,
+            expected_playing: load.playing,
+            _timeout: timeout,
+        });
         handle.send_load(&peer_id, load);
-        self.remote_peer = Some(peer_id);
-        self.disconnected_speaker = None;
-        self.sync_ticker(cx);
         cx.notify();
     }
 
@@ -637,6 +1095,12 @@ impl BitChordConnect {
             ConnectEvent::Disconnected { peer_id, reason } => {
                 log::debug!("bitchord: peer {peer_id} disconnected: {reason}");
                 self.cancel_loads_for_peer(&peer_id);
+                let dropped_transfer = self
+                    .pending_transfer
+                    .as_ref()
+                    .is_some_and(|pending| pending.peer_id == peer_id);
+                self.cancel_transfers_for_peer(&peer_id);
+                let peer_name = self.peer_name(&peer_id);
                 self.connected_peers.retain(|peer| peer.id != peer_id);
                 if self
                     .pairing_code
@@ -645,44 +1109,119 @@ impl BitChordConnect {
                 {
                     self.pairing_code = None;
                 }
-                if self.remote_peer.as_deref() == Some(peer_id.as_str()) {
+                let was_remote = self.remote_peer.as_deref() == Some(peer_id.as_str());
+                if was_remote {
                     self.disconnected_speaker = self.remote_peer.take();
+                    self.clear_devices_phone(cx);
+                }
+                if dropped_transfer {
+                    Toasts::about(
+                        Outcome::Failed,
+                        "toast-bitchord-transfer-failed",
+                        peer_name,
+                        cx,
+                    );
                 }
                 self.sync_ticker(cx);
+                if was_remote && self.any_connected() && !self.handoff_in_flight() {
+                    self.publish_queue(true, cx);
+                    self.publish_state(cx);
+                }
                 cx.notify();
             }
             ConnectEvent::PeerState { peer_id, state } => {
+                let state = *state;
+                if !self.is_connected(&peer_id) {
+                    return;
+                }
+                let confirmed_transfer = self.pending_transfer.as_ref().is_some_and(|pending| {
+                    pending.peer_id == peer_id
+                        && pending.confirmed_by(
+                            &state,
+                            &self.fallback_youtube_ids,
+                            &self.matched_origin_ids,
+                        )
+                });
+                if confirmed_transfer && let Some(transfer) = self.pending_transfer.take() {
+                    if let Some(old) = transfer.previous_remote {
+                        if old != peer_id
+                            && let Some(handle) = &self.handle
+                        {
+                            handle.send_release(old, Release { stop: true });
+                        }
+                    } else {
+                        self.playback
+                            .update(cx, |p, cx| p.locally(cx, |p, cx| p.pause(cx)));
+                    }
+                    self.remote_peer = Some(peer_id.clone());
+                    self.disconnected_speaker = None;
+                    self.notify_scrobbling_remote_takeover(cx);
+                    if let Some(peer) = self
+                        .connected_peers
+                        .iter_mut()
+                        .find(|peer| peer.id == peer_id)
+                    {
+                        peer.state = Some(state);
+                        peer.state_at = Some(Instant::now());
+                    }
+                    self.sync_ticker(cx);
+                    cx.notify();
+                    return;
+                }
+
+                let selected = self.remote_peer.as_ref() == Some(&peer_id);
+                let reconnect = self.disconnected_speaker.as_ref() == Some(&peer_id);
+                let playback = self.playback.read(cx);
+                let busy = self.remote_peer.is_some()
+                    || is_playing_or_starting(playback)
+                    || playback.steered(cx).is_some()
+                    || self.load_task.is_some()
+                    || self.pending_load.is_some()
+                    || self.pending_transfer.is_some()
+                    || self.transfer_prepare.is_some();
+                let follow = phone::follows(&state, selected || (reconnect && !busy), busy);
+                if reconnect {
+                    self.disconnected_speaker = None;
+                }
+                let mut released_selection = false;
+                if follow {
+                    let newly_following = self.remote_peer.as_deref() != Some(peer_id.as_str());
+                    self.remote_peer = Some(peer_id.clone());
+                    if newly_following {
+                        self.notify_scrobbling_remote_takeover(cx);
+                    }
+                } else if selected {
+                    self.remote_peer = None;
+                    self.clear_devices_phone(cx);
+                    released_selection = true;
+                }
                 if let Some(peer) = self
                     .connected_peers
                     .iter_mut()
                     .find(|peer| peer.id == peer_id)
                 {
-                    let selected = self.remote_peer.as_ref() == Some(&peer_id);
-                    let reconnect = self.disconnected_speaker.as_ref() == Some(&peer_id);
-                    let playback = self.playback.read(cx);
-                    let busy = self.remote_peer.is_some()
-                        || is_playing_or_starting(playback)
-                        || playback.steered(cx).is_some()
-                        || self.load_task.is_some()
-                        || self.pending_load.is_some();
-                    let follow = phone::follows(&state, selected || (reconnect && !busy), busy);
-                    if reconnect {
-                        self.disconnected_speaker = None;
-                    }
-                    if follow {
-                        self.remote_peer = Some(peer_id);
-                    } else if selected {
-                        self.remote_peer = None;
-                    }
                     peer.state = Some(state);
                     peer.state_at = Some(Instant::now());
-                    self.sync_ticker(cx);
-                    cx.notify();
                 }
+                self.sync_ticker(cx);
+                if released_selection && !self.handoff_in_flight() {
+                    self.publish_queue(true, cx);
+                    self.publish_state(cx);
+                }
+                cx.notify();
             }
             ConnectEvent::PeerQueue { peer_id, queue } => {
                 if queue.edit {
-                    if self.remote_peer.is_none() && self.is_connected(&peer_id) {
+                    let peer_independent = self
+                        .connected_peers
+                        .iter()
+                        .find(|peer| peer.id == peer_id)
+                        .and_then(|peer| peer.state.as_ref())
+                        .is_some_and(|state| state.independent);
+                    if self.remote_peer.is_none()
+                        && self.is_connected(&peer_id)
+                        && !peer_independent
+                    {
                         self.apply_edit(queue, cx);
                     }
                     return;
@@ -707,27 +1246,77 @@ impl BitChordConnect {
                 }
             }
             ConnectEvent::PeerControl { peer_id, control } => {
-                if self.remote_peer.is_none() {
-                    self.handle_control(Some(peer_id), control, cx);
-                }
+                self.handle_control(Some(peer_id), control, cx);
             }
-            ConnectEvent::PeerLoad { peer_id, load } => {
+            ConnectEvent::PeerLoad { peer_id, mut load } => {
+                // If the peer did not attach scrobble handoff directly on Load, recover any live
+                // scrobble progress already reported on its latest State for the same track.
+                if load.scrobble.is_none()
+                    && let Some(target) = load.tracks.get(load.index as usize)
+                    && let Some(peer) = self.connected_peers.iter().find(|p| p.id == peer_id)
+                    && peer
+                        .state
+                        .as_ref()
+                        .and_then(|s| s.track.as_ref())
+                        .is_some_and(|t| {
+                            wire_id_matches(
+                                &t.id,
+                                &target.id,
+                                &self.fallback_youtube_ids,
+                                &self.matched_origin_ids,
+                            )
+                        })
+                {
+                    load.scrobble = peer.estimated_scrobble_handoff();
+                }
+                self.cancel_pending_transfer();
                 // Android has already stopped its local output for this handoff.
                 self.remote_peer = None;
                 self.disconnected_speaker = None;
+                self.clear_devices_phone(cx);
                 self.handle_load(load, Some(peer_id), cx);
                 cx.notify();
             }
             ConnectEvent::PeerRelease { peer_id, release } => {
                 self.cancel_loads_for_peer(&peer_id);
+                self.cancel_transfers_for_peer(&peer_id);
                 if self.remote_peer.as_deref() == Some(peer_id.as_str()) {
                     self.remote_peer = None;
+                    self.clear_devices_phone(cx);
                 }
                 if release.stop {
-                    self.playback.update(cx, |playback, cx| playback.pause(cx));
+                    self.playback
+                        .update(cx, |playback, cx| playback.locally(cx, |p, cx| p.pause(cx)));
                 }
                 self.sync_ticker(cx);
-                self.publish_state(cx);
+                if !self.handoff_in_flight() {
+                    self.publish_queue(true, cx);
+                    self.publish_state(cx);
+                }
+                cx.notify();
+            }
+            ConnectEvent::PeerError {
+                peer_id,
+                code,
+                message,
+            } => {
+                let detail = message.unwrap_or_else(|| code.clone());
+                log::warn!("bitchord: peer {peer_id} reported error ({code}): {detail}");
+                let rejected_transfer = self
+                    .pending_transfer
+                    .as_ref()
+                    .is_some_and(|pending| pending.peer_id == peer_id);
+                if rejected_transfer {
+                    self.cancel_transfers_for_peer(&peer_id);
+                    let peer_name = self.peer_name(&peer_id);
+                    Toasts::about(
+                        Outcome::Failed,
+                        "toast-bitchord-transfer-failed",
+                        peer_name,
+                        cx,
+                    );
+                }
+                self.last_error = Some(detail);
                 cx.notify();
             }
             ConnectEvent::PeerFavorite { .. }
@@ -791,36 +1380,78 @@ impl BitChordConnect {
         control: WireControl,
         cx: &mut Context<Self>,
     ) {
+        if control.action == "transferHere" {
+            // A stale tap must never transfer the next track or a different speaker.
+            if self.remote_peer.is_none()
+                && !self.handoff_in_flight()
+                && let Some(peer) = peer_id
+                && let Some((queue, index, _)) = self.build_portable_queue(cx)
+                && queue
+                    .get(index as usize)
+                    .is_some_and(|t| control.id.as_ref() == Some(&t.id))
+            {
+                self.transfer_to_phone(peer, cx);
+            }
+            return;
+        }
+        if control.action == "sync" {
+            if self.remote_peer.is_none() && !self.handoff_in_flight() {
+                self.publish_queue(true, cx);
+                self.publish_state(cx);
+            } else if self.remote_peer.is_some()
+                && let Some(handle) = &self.handle
+            {
+                handle.send_state(WireState::default());
+            }
+            return;
+        }
+        if self.remote_peer.is_some() {
+            if self.playback.read(cx).track().is_none()
+                && !matches!(control.action.as_str(), "volume" | "repeat" | "shuffle")
+            {
+                return;
+            }
+            self.remote_peer = None;
+            self.clear_devices_phone(cx);
+        }
+
         let mut republish_queue = false;
         match control.action.as_str() {
             "play" => {
                 self.remote_peer = None;
-                self.playback.update(cx, |playback, cx| playback.resume(cx));
+                self.playback.update(cx, |playback, cx| {
+                    playback.locally(cx, |p, cx| p.resume(cx))
+                });
             }
             "pause" => {
-                self.playback.update(cx, |playback, cx| playback.pause(cx));
+                self.playback
+                    .update(cx, |playback, cx| playback.locally(cx, |p, cx| p.pause(cx)));
             }
             "toggle" => {
                 self.remote_peer = None;
-                self.playback
-                    .update(cx, |playback, cx| playback.toggle_play(cx));
+                self.playback.update(cx, |playback, cx| {
+                    playback.locally(cx, |p, cx| p.toggle_play(cx))
+                });
             }
             "seek" => {
                 if let Some(ms) = control.position_ms {
                     let target = Duration::from_millis(ms.max(0) as u64);
-                    self.playback
-                        .update(cx, |playback, cx| playback.seek(target, cx));
+                    self.playback.update(cx, |playback, cx| {
+                        playback.locally(cx, |p, cx| p.seek(target, cx))
+                    });
                 }
             }
             "next" => {
                 self.remote_peer = None;
-                self.playback.update(cx, |playback, cx| playback.next(cx));
+                self.playback
+                    .update(cx, |playback, cx| playback.locally(cx, |p, cx| p.next(cx)));
                 republish_queue = true;
             }
             "previous" => {
                 self.remote_peer = None;
-                self.playback
-                    .update(cx, |playback, cx| playback.previous(cx));
+                self.playback.update(cx, |playback, cx| {
+                    playback.locally(cx, |p, cx| p.previous(cx))
+                });
                 republish_queue = true;
             }
             "jump" => {
@@ -834,41 +1465,43 @@ impl BitChordConnect {
                 if let Some(uid) = uid {
                     self.remote_peer = None;
                     if !self.try_lazy_apple_jump(&uid, peer_id, cx) {
-                        self.playback
-                            .update(cx, |playback, cx| playback.play_queue(&uid, cx));
+                        self.playback.update(cx, |playback, cx| {
+                            playback.locally(cx, |p, cx| p.play_queue(&uid, cx))
+                        });
                         republish_queue = true;
                     }
                 }
             }
             "volume" => {
                 if let Some(volume) = control.volume {
-                    self.playback
-                        .update(cx, |playback, cx| playback.set_volume(volume, cx));
+                    self.playback.update(cx, |playback, cx| {
+                        playback.locally(cx, |p, cx| p.set_volume(volume, cx))
+                    });
                 }
             }
             "repeat" => {
                 if let Some(repeat) = control.repeat.as_deref() {
                     self.playback.update(cx, |playback, cx| {
-                        playback.set_repeat(repeat_from_wire(repeat), cx)
+                        playback.locally(cx, |p, cx| p.set_repeat(repeat_from_wire(repeat), cx))
                     });
                     republish_queue = true;
                 }
             }
             "shuffle" => {
                 if let Some(shuffle) = control.shuffle {
-                    self.playback
-                        .update(cx, |playback, cx| playback.set_shuffle(shuffle, cx));
+                    self.playback.update(cx, |playback, cx| {
+                        playback.locally(cx, |p, cx| p.set_shuffle(shuffle, cx))
+                    });
                     republish_queue = true;
                 }
             }
             "stop" => {
                 self.playback.update(cx, |playback, cx| {
-                    playback.pause(cx);
-                    playback.seek(Duration::ZERO, cx);
+                    playback.locally(cx, |p, cx| {
+                        p.pause(cx);
+                        p.seek(Duration::ZERO, cx);
+                    });
                 });
-            }
-            "sync" => {
-                republish_queue = true;
             }
             other => {
                 log::debug!("bitchord: ignoring unknown control action '{other}'");
@@ -880,6 +1513,7 @@ impl BitChordConnect {
             self.publish_queue(true, cx);
         }
         self.publish_state(cx);
+        cx.notify();
     }
 
     fn cancel_loads_for_peer(&mut self, peer_id: &str) {
@@ -961,6 +1595,26 @@ impl BitChordConnect {
         let prefer_apple = self.settings.read(cx).prefer_apple_over_youtube();
         {
             let session = self.session.read(cx);
+            // Actual Navidrome tracks sent from Aria must always use signed-in Navidrome (even
+            // when the Apple preference is off), verified before disturbing the active session so
+            // unreachable/missing tracks honestly fall back or reject without tearing down desktop
+            // playback.
+            if target_slug == SUBSONIC_SLUG && !offline {
+                let subsonic_providers = session.stored_providers(SUBSONIC_SLUG);
+                if !subsonic_providers.is_empty() {
+                    self.resolve_navidrome_handoff_load(
+                        load,
+                        raw_idx,
+                        peer_id,
+                        fallbacks,
+                        matched_origins,
+                        tried_apple_match,
+                        subsonic_providers,
+                        cx,
+                    );
+                    return;
+                }
+            }
             // When the user opted into Apple Music AAC over YouTube:
             // - If YouTube is unavailable, or this is a single-track load while already settled on
             //   Apple Music, match the selected track directly onto Apple Music (one bounded
@@ -992,6 +1646,7 @@ impl BitChordConnect {
                 fallbacks,
                 matched_origins,
                 tried_apple_match,
+                None,
                 cx,
             );
             return;
@@ -1068,16 +1723,253 @@ impl BitChordConnect {
 
         self.pending_load = Some(PendingLoad {
             target_slug,
+            target_account_slug: Some(switch_slug),
             target_name: name,
             peer_id,
             load,
             fallbacks,
             matched_origins,
             tried_apple_match,
+            resolved_track: None,
             started_at: self.handoff_started,
         });
         self.session
             .update(cx, |session, cx| session.switch(switch_slug, cx));
+    }
+
+    /// Probes every signed-in Subsonic/Navidrome account for an incoming `navidrome:<id>` track
+    /// before touching the active session. Works regardless of `prefer_apple_over_youtube`.
+    ///
+    /// When Sonora is already on YouTube and the queue can stay on YouTube without losing any
+    /// fallback-less Navidrome neighbors, the resolved Navidrome track plays directly on the
+    /// auxiliary Subsonic engine (keeping YouTube session and mixed queues intact with instant
+    /// runtime fallback). Otherwise Sonora switches cleanly to the verified Subsonic account.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_navidrome_handoff_load(
+        &mut self,
+        load: Load,
+        raw_idx: usize,
+        peer_id: Option<String>,
+        fallbacks: HashMap<String, String>,
+        matched_origins: HashMap<String, String>,
+        tried_apple_match: bool,
+        subsonic_providers: Vec<Arc<dyn music::MusicProvider>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(raw_id) = parse_navidrome_id(&load.tracks[raw_idx].id).map(str::to_owned) else {
+            Toasts::show(Outcome::Warning, "toast-bitchord-unsupported-track", cx);
+            self.report_load_error(peer_id.as_deref(), "That track cannot be played on Sonora");
+            return;
+        };
+        let song = song_ref_for_connect_track(&load.tracks[raw_idx]);
+        let active_subsonic = {
+            let session = self.session.read(cx);
+            (settled_on(session, SUBSONIC_SLUG))
+                .then(|| {
+                    Some((
+                        session.provider_slug()?,
+                        session.client()?,
+                        session.playback()?,
+                    ))
+                })
+                .flatten()
+        };
+
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let generation = self.load_generation;
+        let task_peer = peer_id.clone();
+
+        let handle = self.io.spawn(async move {
+            let deadline = Instant::now() + HANDOFF_TRACK_TIMEOUT;
+            if let Some((slug, client, playback)) = active_subsonic
+                && let Some(remaining) = remaining_budget(deadline)
+                && let Ok(Ok(track)) = tokio::time::timeout(remaining, client.track(&raw_id)).await
+                && track.playable
+            {
+                return Some(ResolvedAlternative {
+                    kind: SUBSONIC_SLUG,
+                    slug,
+                    track,
+                    api: client,
+                    playback,
+                });
+            }
+            resolve_navidrome_track_until(
+                None,
+                subsonic_providers,
+                &raw_id,
+                song.as_ref(),
+                deadline,
+            )
+            .await
+        });
+        let abort = handle.abort_handle();
+        let task = cx.spawn(async move |this, cx| {
+            let resolved = handle.await.ok().flatten();
+            this.update(cx, |this, cx| {
+                if this.load_generation != generation {
+                    return;
+                }
+                this.load_task = None;
+                if this.handoff_started.elapsed() >= HANDOFF_SWITCH_BUDGET {
+                    this.report_load_error(peer_id.as_deref(), "Handoff timed out");
+                    return;
+                }
+                let Some(mut resolved) = resolved else {
+                    if this.try_fallback_load(
+                        SUBSONIC_SLUG,
+                        &load,
+                        raw_idx,
+                        peer_id.clone(),
+                        &fallbacks,
+                        &matched_origins,
+                        tried_apple_match,
+                        cx,
+                    ) {
+                        return;
+                    }
+                    Toasts::show(Outcome::Failed, "toast-bitchord-load-failed", cx);
+                    this.report_load_error(
+                        peer_id.as_deref(),
+                        "Could not find that Navidrome track on Sonora",
+                    );
+                    return;
+                };
+
+                // Preserve wire ISRC if the Subsonic server omitted it.
+                if resolved.track.meta.isrc.is_none()
+                    && let Some(isrc) = load.tracks[raw_idx]
+                        .isrc
+                        .as_deref()
+                        .and_then(Isrc::read)
+                        .map(String::from)
+                {
+                    resolved.track.meta.edit(|meta| meta.isrc = Some(isrc));
+                }
+
+                let settled_same_subsonic = {
+                    let session = this.session.read(cx);
+                    session.provider_slug() == Some(resolved.slug)
+                        && matches!(
+                            session.state(),
+                            SessionState::SignedIn(_) | SessionState::Offline(_)
+                        )
+                        && session.client().is_some()
+                };
+                if settled_same_subsonic {
+                    let Some((mut tracks, start_index, pending_slots)) =
+                        portable_window_for_load(&load.tracks, raw_idx, SUBSONIC_SLUG, generation)
+                    else {
+                        Toasts::show(Outcome::Warning, "toast-bitchord-unsupported-track", cx);
+                        this.report_load_error(
+                            peer_id.as_deref(),
+                            "That track cannot be played on Sonora",
+                        );
+                        return;
+                    };
+                    tracks[start_index] = resolved.track;
+                    this.start_resolved_handoff(
+                        SUBSONIC_SLUG,
+                        &load,
+                        raw_idx,
+                        peer_id,
+                        fallbacks,
+                        matched_origins,
+                        tracks,
+                        start_index,
+                        pending_slots,
+                        HashMap::new(),
+                        None,
+                        cx,
+                    );
+                    return;
+                }
+
+                let can_override_on_youtube = {
+                    let session = this.session.read(cx);
+                    settled_on(session, YOUTUBE_SLUG)
+                        && session.client().is_some()
+                        && valid_youtube_fallback(&load.tracks[raw_idx]).is_some()
+                        && queue_has_non_navidrome_youtube(&load.tracks, raw_idx)
+                        && !queue_has_fallbackless_navidrome(&load.tracks, raw_idx)
+                };
+                if can_override_on_youtube
+                    && let Some(yt_id) =
+                        valid_youtube_fallback(&load.tracks[raw_idx]).map(str::to_owned)
+                    && let Some((mut tracks, start_index, pending_slots)) =
+                        portable_window_for_load(&load.tracks, raw_idx, YOUTUBE_SLUG, generation)
+                {
+                    let original_id = TrackId::Provider(yt_id);
+                    let target = &mut tracks[start_index];
+                    target.id = Some(original_id.clone());
+                    target.playable = true;
+                    if target.name.is_empty() {
+                        target.name = resolved.track.name.clone();
+                    }
+                    if target.artists.is_empty() {
+                        target.artists = resolved.track.artists.clone();
+                    }
+                    if target.album.is_empty() {
+                        target.album = resolved.track.album.clone();
+                    }
+                    if target.duration.is_zero() {
+                        target.duration = resolved.track.duration;
+                    }
+                    if target.meta.isrc.is_none()
+                        && let Some(isrc) = resolved.track.meta.isrc.clone()
+                    {
+                        target.meta.edit(|meta| meta.isrc = Some(isrc));
+                    }
+                    let explicit_navidrome = collect_explicit_navidrome_ids(&load.tracks);
+                    this.start_resolved_handoff(
+                        YOUTUBE_SLUG,
+                        &load,
+                        raw_idx,
+                        peer_id,
+                        fallbacks,
+                        matched_origins,
+                        tracks,
+                        start_index,
+                        pending_slots,
+                        explicit_navidrome,
+                        Some((original_id, resolved)),
+                        cx,
+                    );
+                    return;
+                }
+
+                if this.session.read(cx).is_pending() {
+                    Toasts::show(Outcome::Warning, "toast-bitchord-provider-busy", cx);
+                    this.report_load_error(
+                        peer_id.as_deref(),
+                        "Another sign-in is in progress on Sonora",
+                    );
+                    return;
+                }
+
+                this.pending_load = Some(PendingLoad {
+                    target_slug: SUBSONIC_SLUG,
+                    target_account_slug: Some(resolved.slug),
+                    target_name: "Navidrome",
+                    peer_id,
+                    load,
+                    fallbacks,
+                    matched_origins,
+                    tried_apple_match,
+                    resolved_track: Some(resolved.track),
+                    started_at: this.handoff_started,
+                });
+                let switch_slug = resolved.slug;
+                this.session
+                    .update(cx, |session, cx| session.switch(switch_slug, cx));
+            })
+            .ok();
+        });
+        self.load_task = Some(ActiveLoad {
+            peer_id: task_peer,
+            _task: task,
+            abort,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1292,7 +2184,11 @@ impl BitChordConnect {
             );
             return;
         }
-        if settled_on(session, pending.target_slug) && session.client().is_some() {
+        let account_matches = pending
+            .target_account_slug
+            .is_none_or(|slug| session.provider_slug() == Some(slug));
+        if settled_on(session, pending.target_slug) && account_matches && session.client().is_some()
+        {
             self.resolve_and_play_load(
                 pending.target_slug,
                 pending.load,
@@ -1300,6 +2196,7 @@ impl BitChordConnect {
                 pending.fallbacks,
                 pending.matched_origins,
                 pending.tried_apple_match,
+                pending.resolved_track,
                 cx,
             );
         } else {
@@ -1342,6 +2239,7 @@ impl BitChordConnect {
         fallbacks: HashMap<String, String>,
         matched_origins: HashMap<String, String>,
         tried_apple_match: bool,
+        pre_resolved: Option<Track>,
         cx: &mut Context<Self>,
     ) {
         let raw_idx = load
@@ -1371,7 +2269,7 @@ impl BitChordConnect {
 
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
-        let Some((tracks, start_index, pending_slots)) =
+        let Some((mut tracks, start_index, pending_slots)) =
             portable_window_for_load(&load.tracks, raw_idx, target_slug, generation)
         else {
             Toasts::show(Outcome::Warning, "toast-bitchord-unsupported-track", cx);
@@ -1379,10 +2277,43 @@ impl BitChordConnect {
             return;
         };
 
-        let position = Duration::from_millis(load.position_ms.max(0) as u64);
-        let playing = load.playing;
-        let repeat = repeat_from_wire(&load.repeat);
-        let shuffle = load.shuffle;
+        if let Some(resolved_track) = pre_resolved {
+            tracks[start_index] = resolved_track;
+            let explicit_navidrome = if target_slug == YOUTUBE_SLUG {
+                collect_explicit_navidrome_ids(&load.tracks)
+            } else {
+                HashMap::new()
+            };
+            // Defer one turn so `Playback` processes `SessionEvent::SignedIn` (`start_engine` and
+            // `adopt`) before `start_resolved_handoff` replaces the queue and starts playback.
+            self.settling_handoff = true;
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                this.update(cx, |this, cx| {
+                    this.settling_handoff = false;
+                    if this.load_generation != generation {
+                        return;
+                    }
+                    this.start_resolved_handoff(
+                        target_slug,
+                        &load,
+                        raw_idx,
+                        peer_id,
+                        fallbacks,
+                        matched_origins,
+                        tracks,
+                        start_index,
+                        pending_slots,
+                        explicit_navidrome,
+                        None,
+                        cx,
+                    );
+                })
+                .ok();
+            });
+            return;
+        }
+
         let task_peer = peer_id.clone();
 
         let handle = self
@@ -1439,81 +2370,25 @@ impl BitChordConnect {
                     );
                     return;
                 };
-                let mut position = position;
-                let mut playing = playing;
-                let mut handoff = load.scrobble.clone();
-                if let Some(remote) = &this.remote_peer {
-                    if Some(remote) != peer_id.as_ref() {
-                        return;
-                    }
-                    let Some(latest) = this.resume_load(remote) else {
-                        return;
-                    };
-                    let latest_track = &latest.tracks[latest.index as usize];
-                    let target_id = load.tracks[raw_idx].id.as_str();
-                    if !wire_id_matches(&latest_track.id, target_id, &fallbacks, &matched_origins)
-                        && valid_youtube_fallback(latest_track) != Some(target_id)
-                    {
-                        return;
-                    }
-                    position = Duration::from_millis(latest.position_ms.max(0) as u64);
-                    playing = latest.playing;
-                    if latest.scrobble.is_some() {
-                        handoff = latest.scrobble;
-                    }
-                    if let Some(handle) = &this.handle {
-                        handle.send_release(remote, Release { stop: true });
-                    }
-                }
-                this.remote_peer = None;
-                this.fallback_youtube_ids = fallbacks;
-                this.matched_origin_ids = matched_origins;
-                this.clear_apple_bg_matching();
-                for (_, placeholder, wire) in &pending_slots {
-                    this.apple_slots.insert(
-                        placeholder.clone(),
-                        AppleQueueSlot {
-                            wire: wire.clone(),
-                            unmatched: false,
-                        },
-                    );
-                }
-                if let Some(scrobbling) = &this.scrobbling {
-                    match (
-                        handoff,
-                        tracks.get(resolved_start).and_then(|t| t.id.clone()),
-                    ) {
-                        (Some(handoff), Some(track_id)) => {
-                            scrobbling.update(cx, |s, _| s.stage_handoff(track_id, handoff));
-                        }
-                        _ => {
-                            scrobbling.update(cx, |s, _| s.clear_pending_handoff());
-                        }
-                    }
-                }
-                let window = shuffle.then(|| remote_rows(tracks.clone(), resolved_start));
-                this.playback.update(cx, |playback, cx| {
-                    playback.locally(cx, |playback, cx| {
-                        playback.set_repeat(repeat, cx);
-                        playback.set_shuffle(shuffle, cx);
-                        playback.start_at(tracks, resolved_start, None, position, cx);
-                        if !playing {
-                            playback.pause(cx);
-                        }
-                    })
-                });
-                if let Some((past, current, next)) = window {
-                    this.queue.update(cx, |q, cx| {
-                        q.replace_remote(past, current, next, Reach::Handed, cx)
-                    });
-                }
-                if target_slug == APPLE_SLUG && !pending_slots.is_empty() {
-                    this.refresh_apple_window(cx);
-                }
-                this.sync_ticker(cx);
-                this.publish_queue(true, cx);
-                this.publish_state(cx);
-                cx.notify();
+                let explicit_navidrome = if target_slug == YOUTUBE_SLUG {
+                    collect_explicit_navidrome_ids(&load.tracks)
+                } else {
+                    HashMap::new()
+                };
+                this.start_resolved_handoff(
+                    target_slug,
+                    &load,
+                    raw_idx,
+                    peer_id,
+                    fallbacks,
+                    matched_origins,
+                    tracks,
+                    resolved_start,
+                    pending_slots,
+                    explicit_navidrome,
+                    None,
+                    cx,
+                );
             })
             .ok();
         });
@@ -1522,6 +2397,108 @@ impl BitChordConnect {
             _task: task,
             abort,
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_resolved_handoff(
+        &mut self,
+        target_slug: &'static str,
+        load: &Load,
+        raw_idx: usize,
+        peer_id: Option<String>,
+        fallbacks: HashMap<String, String>,
+        matched_origins: HashMap<String, String>,
+        tracks: Vec<Track>,
+        resolved_start: usize,
+        pending_slots: Vec<(usize, TrackId, ConnectTrack)>,
+        explicit_navidrome: HashMap<TrackId, String>,
+        staged_override: Option<(TrackId, ResolvedAlternative)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut position = Duration::from_millis(load.position_ms.max(0) as u64);
+        let mut playing = load.playing;
+        let repeat = repeat_from_wire(&load.repeat);
+        let shuffle = load.shuffle;
+        let mut handoff = load.scrobble.clone();
+        if let Some(remote) = &self.remote_peer {
+            if Some(remote) != peer_id.as_ref() {
+                return;
+            }
+            let Some(latest) = self.resume_load(remote) else {
+                return;
+            };
+            let latest_track = &latest.tracks[latest.index as usize];
+            let target_id = load.tracks[raw_idx].id.as_str();
+            if !wire_id_matches(&latest_track.id, target_id, &fallbacks, &matched_origins)
+                && valid_youtube_fallback(latest_track) != Some(target_id)
+            {
+                return;
+            }
+            position = Duration::from_millis(latest.position_ms.max(0) as u64);
+            playing = latest.playing;
+            if latest.scrobble.is_some() {
+                handoff = latest.scrobble;
+            }
+            if let Some(handle) = &self.handle {
+                handle.send_release(remote, Release { stop: true });
+            }
+        }
+        // Clear remote ownership synchronously before staging scrobble handoff and starting local
+        // playback so Scrobbling never observes a stale remote owner and discards the handoff.
+        self.remote_peer = None;
+        self.clear_devices_phone(cx);
+        self.fallback_youtube_ids = fallbacks;
+        self.matched_origin_ids = matched_origins;
+        self.clear_apple_bg_matching();
+        for (_, placeholder, wire) in &pending_slots {
+            self.apple_slots.insert(
+                placeholder.clone(),
+                AppleQueueSlot {
+                    wire: wire.clone(),
+                    unmatched: false,
+                },
+            );
+        }
+        if let Some(scrobbling) = &self.scrobbling {
+            match (
+                handoff,
+                tracks.get(resolved_start).and_then(|t| t.id.clone()),
+            ) {
+                (Some(handoff), Some(track_id)) => {
+                    scrobbling.update(cx, |s, _| s.stage_handoff(track_id, handoff));
+                }
+                _ => {
+                    scrobbling.update(cx, |s, _| s.clear_pending_handoff());
+                }
+            }
+        }
+        let window = shuffle.then(|| remote_rows(tracks.clone(), resolved_start));
+        self.playback.update(cx, |playback, cx| {
+            playback.set_explicit_navidrome(explicit_navidrome);
+            if let Some((original_id, alt)) = staged_override {
+                playback.stage_override(original_id, alt);
+            }
+            playback.locally(cx, |playback, cx| {
+                playback.set_repeat(repeat, cx);
+                playback.set_shuffle(shuffle, cx);
+                playback.start_at(tracks, resolved_start, None, position, cx);
+                if !playing {
+                    playback.pause(cx);
+                }
+            })
+        });
+        if let Some((past, current, next)) = window {
+            self.queue.update(cx, |q, cx| {
+                q.replace_remote(past, current, next, Reach::Handed, cx)
+            });
+        }
+        if target_slug == APPLE_SLUG && !pending_slots.is_empty() {
+            self.refresh_apple_window(cx);
+        }
+        self.sync_ticker(cx);
+        self.publish_queue(true, cx);
+        self.publish_state(cx);
+        cx.notify();
     }
 
     fn sync_ticker(&mut self, cx: &mut Context<Self>) {
@@ -1544,7 +2521,12 @@ impl BitChordConnect {
                                 this.ticker = None;
                                 return false;
                             }
-                            this.publish_state(cx);
+                            let recently_sent = this
+                                .last_state_published
+                                .is_some_and(|at| at.elapsed() < MIN_TICK_PUBLISH_GAP);
+                            if !recently_sent && !this.handoff_in_flight() {
+                                this.publish_state(cx);
+                            }
                             true
                         })
                         .unwrap_or(false);
@@ -1565,11 +2547,13 @@ impl BitChordConnect {
         if !self.any_connected() || self.remote_peer.is_some() {
             return;
         }
+        self.last_state_published = Some(Instant::now());
         let playback = self.playback.read(cx);
         let session = self.session.read(cx);
         let active_override = playback.active_override();
-        let track = playback.track().and_then(|track| {
+        let mut track = playback.track().and_then(|track| {
             to_connect_track(track, session, &self.fallback_youtube_ids, active_override)
+                .or_else(|| to_display_connect_track(track, session))
         });
         if let Some(wire) = &track
             && let Some(yt_id) = wire.fallback_youtube_id.as_deref()
@@ -1581,12 +2565,41 @@ impl BitChordConnect {
         let duration_ms = track
             .as_ref()
             .and_then(|wire| wire.duration_ms)
+            .filter(|&ms| ms > 0)
             .or_else(|| {
                 playback
                     .track()
                     .map(|track| track.duration.as_millis() as i64)
+                    .filter(|&ms| ms > 0)
+            })
+            .or_else(|| {
+                self.queue
+                    .read(cx)
+                    .current()
+                    .map(|track| track.duration.as_millis() as i64)
+                    .filter(|&ms| ms > 0)
             })
             .unwrap_or(0);
+        if let Some(wire) = track.as_mut()
+            && duration_ms > 0
+            && wire.duration_ms.unwrap_or(0) <= 0
+        {
+            wire.duration_ms = Some(duration_ms);
+        }
+        let mut position_ms = playback.live_position().as_millis().min(i64::MAX as u128) as i64;
+        if duration_ms > 0 {
+            position_ms = position_ms.min(duration_ms);
+        }
+        let source = playback
+            .track()
+            .and_then(|track| readable_source_name(track, session, active_override));
+        let quality = match playback.state() {
+            PlaybackState::Idle | PlaybackState::Failed(_) => None,
+            _ => playback
+                .track_signal()
+                .flatten()
+                .and_then(format_proven_quality),
+        };
         let scrobble = self
             .scrobbling
             .as_ref()
@@ -1597,13 +2610,17 @@ impl BitChordConnect {
             buffering: matches!(playback.state(), PlaybackState::Loading),
             ended: matches!(playback.state(), PlaybackState::Idle) && playback.track().is_none(),
             track,
-            position_ms: playback.live_position().as_millis() as i64,
+            position_ms,
             duration_ms,
             volume: playback.volume().clamp(0.0, 1.0),
             repeat: repeat_to_wire(playback.repeat(cx)).to_owned(),
             shuffle: self.queue.read(cx).shuffle(),
             rate: 1.0,
             scrobble,
+            source,
+            quality,
+            independent: false,
+            can_request_transfer: true,
         };
         handle.send_state(state);
     }
@@ -2539,6 +3556,198 @@ fn repeat_from_wire(raw: &str) -> Repeat {
     }
 }
 
+/// Display-only `ConnectTrack` for playing desktop tracks whose provider is not portable across
+/// devices (such as local files, Apple personal library uploads `i.*`, Spotify, or Tidal), so a
+/// paired phone still receives accurate track metadata, duration, and seek position without
+/// exposing local filesystem paths or falsely marking the track portable.
+fn to_display_connect_track(track: &Track, session: &Session) -> Option<ConnectTrack> {
+    let id = track.id.as_ref()?;
+    let wire_id = match id {
+        TrackId::Local(raw) => format!("local:{:016x}", fnv1a_64(raw.to_string_lossy().as_bytes())),
+        TrackId::Provider(raw) => {
+            let kind = session
+                .provider_slug()
+                .map(music::credentials::kind)
+                .unwrap_or("track");
+            format!("{kind}:{raw}")
+        }
+        TrackId::Station(raw) => format!("station:{:016x}", fnv1a_64(raw.as_bytes())),
+    };
+    let album = (!track.album.is_empty()).then(|| track.album.to_string());
+    let duration_ms = (!track.duration.is_zero()).then_some(track.duration.as_millis() as i64);
+    let thumbnail = track
+        .cover
+        .as_deref()
+        .filter(|_| !id.is_local() && session.public_art())
+        .map(str::to_owned);
+    let isrc = track
+        .meta
+        .isrc
+        .as_deref()
+        .and_then(Isrc::read)
+        .map(String::from);
+    Some(ConnectTrack {
+        id: wire_id,
+        title: track.name.clone(),
+        artist: track.artists.to_string(),
+        artist_id: None,
+        album,
+        album_id: None,
+        duration_ms,
+        thumbnail,
+        explicit: track.explicit,
+        video: false,
+        fallback_youtube_id: None,
+        isrc,
+    })
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Human-readable provider name for the actual serving audio source (never server URLs, account
+/// labels, or secrets).
+fn readable_source_name(
+    track: &Track,
+    session: &Session,
+    active_override: Option<&ActiveOverride>,
+) -> Option<String> {
+    let id = track.id.as_ref()?;
+    if id.is_local() {
+        return Some("Local Files".to_owned());
+    }
+    if id.is_station() {
+        return Some("Radio".to_owned());
+    }
+    if let Some(ov) = active_override.filter(|ov| &ov.original_id == id) {
+        return Some(readable_provider_kind(ov.kind).to_owned());
+    }
+    if let Some(slug) = session.provider_slug() {
+        return Some(readable_provider_kind(music::credentials::kind(slug)).to_owned());
+    }
+    session.provider_name().map(str::to_owned)
+}
+
+fn readable_provider_kind(kind: &str) -> &'static str {
+    match kind {
+        SUBSONIC_SLUG => "Navidrome",
+        YOUTUBE_SLUG => "YouTube",
+        APPLE_SLUG => "Apple Music",
+        "spotify" => "Spotify",
+        "tidal" => "Tidal",
+        "deezer" => "Deezer",
+        "jellyfin" => "Jellyfin",
+        "plex" => "Plex",
+        "soundcloud" => "SoundCloud",
+        "local" => "Local Files",
+        _ => "Streaming",
+    }
+}
+
+/// Formats ONLY proven current decoder format/codec from [`TrackSignal`], returning `None` when
+/// unknown or unrecognized (never guessed from provider or track metadata).
+fn format_proven_quality(signal: &TrackSignal) -> Option<String> {
+    let encoding = signal.encoding?;
+    match encoding {
+        Encoding::Flac { depth, rate } => {
+            let eff_rate = if rate > 0 { rate } else { signal.rate };
+            Some(format_lossless("FLAC", depth, eff_rate))
+        }
+        Encoding::Alac { depth } => Some(format_lossless("ALAC", depth, signal.rate)),
+        Encoding::Pcm { depth } => Some(format_lossless("PCM", depth, signal.rate)),
+        Encoding::Aac { kbps } => Some(format_lossy("AAC", kbps)),
+        Encoding::Opus { kbps } => Some(format_lossy("Opus", kbps)),
+        Encoding::Vorbis { kbps } => Some(format_lossy("Vorbis", kbps)),
+        Encoding::Mp3 { kbps } => Some(format_lossy("MP3", kbps)),
+        Encoding::Other => None,
+    }
+}
+
+fn format_lossless(codec: &str, depth: u8, rate: u32) -> String {
+    let mut parts = vec![codec.to_owned()];
+    if depth > 0 {
+        parts.push(format!("{depth}-bit"));
+    }
+    if let Some(khz) = format_khz(rate) {
+        parts.push(khz);
+    }
+    parts.join(" · ")
+}
+
+fn format_lossy(codec: &str, kbps: u32) -> String {
+    match kbps > 0 {
+        true => format!("{codec} · {kbps} kbps"),
+        false => codec.to_owned(),
+    }
+}
+
+fn format_khz(rate: u32) -> Option<String> {
+    if rate == 0 {
+        return None;
+    }
+    Some(match rate % 1000 {
+        0 => format!("{} kHz", rate / 1000),
+        _ => format!("{:.1} kHz", f64::from(rate) / 1000.0),
+    })
+}
+
+fn collect_explicit_navidrome_ids(tracks: &[ConnectTrack]) -> HashMap<TrackId, String> {
+    tracks
+        .iter()
+        .filter_map(|track| {
+            let navi_id = parse_navidrome_id(&track.id)?;
+            let yt_id = valid_youtube_fallback(track)?;
+            Some((TrackId::Provider(yt_id.to_owned()), navi_id.to_owned()))
+        })
+        .collect()
+}
+
+fn queue_has_non_navidrome_youtube(tracks: &[ConnectTrack], index: usize) -> bool {
+    tracks
+        .iter()
+        .enumerate()
+        .take(index.saturating_add(QUEUE_AHEAD + 1))
+        .skip(index.saturating_sub(QUEUE_BEHIND))
+        .any(|(_, track)| parse_navidrome_id(&track.id).is_none() && is_youtube_id(&track.id))
+}
+
+fn queue_has_fallbackless_navidrome(tracks: &[ConnectTrack], index: usize) -> bool {
+    tracks
+        .iter()
+        .enumerate()
+        .take(index.saturating_add(QUEUE_AHEAD + 1))
+        .skip(index.saturating_sub(QUEUE_BEHIND))
+        .any(|(_, track)| {
+            parse_navidrome_id(&track.id).is_some() && valid_youtube_fallback(track).is_none()
+        })
+}
+
+fn normalized_track_identity_matches(a: &ConnectTrack, b: &ConnectTrack) -> bool {
+    let title_a = a.title.trim().to_ascii_lowercase();
+    let title_b = b.title.trim().to_ascii_lowercase();
+    if title_a.is_empty() || title_a != title_b {
+        return false;
+    }
+    let clean = |s: &str| {
+        let s = s.trim();
+        let s = if s.len() > 8 && s[s.len() - 8..].eq_ignore_ascii_case(" - topic") {
+            s[..s.len() - 8].trim_end()
+        } else {
+            s
+        };
+        s.to_ascii_lowercase()
+    };
+    let artist_a = clean(&a.artist);
+    let artist_b = clean(&b.artist);
+    !artist_a.is_empty() && artist_a == artist_b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2774,6 +3983,7 @@ mod tests {
             shuffle: false,
             rate: 1.5,
             scrobble: None,
+            ..WireState::default()
         });
         assert_eq!(phone.estimated_position_ms_at(later), 5_000);
 
@@ -2838,6 +4048,7 @@ mod tests {
                     started_at_ms: 1_700_000_000_000,
                     credited: vec!["lastfm".into()],
                 }),
+                ..WireState::default()
             }),
             state_at: Some(base_time),
             queue: None,
@@ -2924,6 +4135,74 @@ mod tests {
             &state,
         );
         assert_eq!(resumed.scrobble, Some(handoff));
+    }
+
+    #[test]
+    fn format_proven_quality_formats_known_codecs_and_returns_none_for_unknown() {
+        let signal = |encoding: Option<Encoding>, rate: u32| TrackSignal {
+            encoding,
+            converted: None,
+            rate,
+            channels: 2,
+            normalisation: music::Normalisation::Off,
+            direct: false,
+        };
+        assert_eq!(
+            format_proven_quality(&signal(
+                Some(Encoding::Flac {
+                    depth: 24,
+                    rate: 96_000
+                }),
+                96_000
+            ))
+            .as_deref(),
+            Some("FLAC · 24-bit · 96 kHz")
+        );
+        assert_eq!(
+            format_proven_quality(&signal(
+                Some(Encoding::Flac {
+                    depth: 16,
+                    rate: 44_100
+                }),
+                44_100
+            ))
+            .as_deref(),
+            Some("FLAC · 16-bit · 44.1 kHz")
+        );
+        assert_eq!(
+            format_proven_quality(&signal(Some(Encoding::Alac { depth: 24 }), 48_000)).as_deref(),
+            Some("ALAC · 24-bit · 48 kHz")
+        );
+        assert_eq!(
+            format_proven_quality(&signal(Some(Encoding::Pcm { depth: 16 }), 44_100)).as_deref(),
+            Some("PCM · 16-bit · 44.1 kHz")
+        );
+        assert_eq!(
+            format_proven_quality(&signal(Some(Encoding::Aac { kbps: 256 }), 44_100)).as_deref(),
+            Some("AAC · 256 kbps")
+        );
+        assert_eq!(
+            format_proven_quality(&signal(Some(Encoding::Opus { kbps: 128 }), 48_000)).as_deref(),
+            Some("Opus · 128 kbps")
+        );
+        assert_eq!(
+            format_proven_quality(&signal(Some(Encoding::Opus { kbps: 0 }), 48_000)).as_deref(),
+            Some("Opus")
+        );
+        assert_eq!(
+            format_proven_quality(&signal(Some(Encoding::Mp3 { kbps: 320 }), 44_100)).as_deref(),
+            Some("MP3 · 320 kbps")
+        );
+        assert_eq!(
+            format_proven_quality(&signal(Some(Encoding::Vorbis { kbps: 160 }), 44_100)).as_deref(),
+            Some("Vorbis · 160 kbps")
+        );
+        // Unknown or unrecognized decoder format must always be None (null on wire), never faked.
+        assert_eq!(
+            format_proven_quality(&signal(Some(Encoding::Other), 44_100)),
+            None
+        );
+        assert_eq!(format_proven_quality(&signal(None, 96_000)), None);
     }
 }
 

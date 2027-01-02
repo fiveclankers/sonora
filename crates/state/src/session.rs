@@ -731,21 +731,30 @@ impl Session {
             .map(|provider| (provider.name(), provider.stored()))
     }
 
+    /// Every stored provider matching `kind` (for example `"apple"` or `"subsonic"`, including
+    /// multi-account siblings), with the active provider first when it matches.
+    pub(crate) fn stored_providers(&self, kind: &str) -> Vec<Arc<dyn MusicProvider>> {
+        let mut out = Vec::new();
+        let active_index = self.active.filter(|&index| {
+            let provider = &self.providers[index];
+            provider.kind() == kind && provider.stored()
+        });
+        if let Some(index) = active_index {
+            out.push(self.providers[index].clone());
+        }
+        for (index, provider) in self.providers.iter().enumerate() {
+            if Some(index) != active_index && provider.kind() == kind && provider.stored() {
+                out.push(provider.clone());
+            }
+        }
+        out
+    }
+
     /// The first stored provider matching `kind` (for example `"apple"` or `"subsonic"`,
     /// including multi-account siblings), for background lookup or playback priority without
     /// switching the active session.
     pub(crate) fn stored_provider(&self, kind: &str) -> Option<Arc<dyn MusicProvider>> {
-        if let Some(active) = self
-            .active
-            .map(|index| &self.providers[index])
-            .filter(|provider| provider.kind() == kind && provider.stored())
-        {
-            return Some(active.clone());
-        }
-        self.providers
-            .iter()
-            .find(|provider| provider.kind() == kind && provider.stored())
-            .cloned()
+        self.stored_providers(kind).into_iter().next()
     }
 
     pub fn local_slug(&self) -> &'static str {

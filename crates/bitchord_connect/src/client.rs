@@ -23,13 +23,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const PAIR_ACCEPT_TIMEOUT: Duration = Duration::from_secs(95);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-const RETRY_TICK: Duration = Duration::from_secs(10);
-const MAX_BACKOFF: Duration = Duration::from_secs(60);
+// A paired phone may only start listening when Aria comes to the foreground.
+// Bound the wait on networks without multicast discovery, even after a long sleep.
+const RETRY_TICK: Duration = Duration::from_secs(2);
+const MAX_BACKOFF: Duration = Duration::from_secs(4);
 
 /// Commands accepted by the background Connect manager.
 #[derive(Debug, Clone)]
 pub enum ConnectCommand {
-    SendState(State),
+    SendState(Box<State>),
     SendQueue(Queue),
     SendLoad {
         peer_id: String,
@@ -83,7 +85,7 @@ pub enum ConnectEvent {
     QrReady(PairingQr),
     PeerState {
         peer_id: String,
-        state: State,
+        state: Box<State>,
     },
     PeerQueue {
         peer_id: String,
@@ -123,6 +125,11 @@ pub enum ConnectEvent {
     PeerLyricsAnswer {
         peer_id: String,
         answer: LyricsAnswer,
+    },
+    PeerError {
+        peer_id: String,
+        code: String,
+        message: Option<String>,
     },
     PairedPhonesChanged(Vec<PairedPhone>),
     Error(String),
@@ -173,7 +180,7 @@ impl ConnectHandle {
     }
 
     pub fn send_state(&self, state: State) {
-        let _ = self.send(ConnectCommand::SendState(state));
+        let _ = self.send(ConnectCommand::SendState(Box::new(state)));
     }
 
     pub fn send_queue(&self, queue: Queue) {
@@ -525,6 +532,15 @@ impl ManagerState {
         {
             return;
         }
+        // A matching announcement after wake is a fresh reachability signal.
+        // Never replace a live connection or bypass pairing authentication.
+        if peer
+            .id
+            .as_deref()
+            .is_some_and(|id| self.store.find(id).is_some())
+        {
+            self.backoff.remove(&(peer.host.clone(), peer.port));
+        }
         self.start_dial(peer.host, peer.port, false, false);
     }
 
@@ -672,7 +688,9 @@ impl ManagerState {
     }
 
     fn dial_remembered(&mut self) {
-        let endpoints = self.store.remembered_endpoints();
+        // The same phone can have both a manual address and a LAN address.
+        // Once connected, retrying its other address can replace a healthy session.
+        let endpoints = self.store.endpoints_for(|id| !self.is_peer_connected(id));
         for (host, port) in endpoints {
             self.start_dial(host, port, false, false);
         }
@@ -1160,11 +1178,11 @@ fn dispatch_event(
             peer_id: peer_id.to_string(),
             answer,
         },
-        ConnectMessage::ConnectError(err) => ConnectEvent::Error(format!(
-            "Peer error ({}): {}",
-            err.code,
-            err.message.unwrap_or_default()
-        )),
+        ConnectMessage::ConnectError(err) => ConnectEvent::PeerError {
+            peer_id: peer_id.to_string(),
+            code: err.code,
+            message: err.message,
+        },
         ConnectMessage::Pong(_)
         | ConnectMessage::Ping(_)
         | ConnectMessage::Hello(_)
@@ -1479,5 +1497,32 @@ mod tests {
         );
         assert!(rx_a.try_recv().is_err());
         assert!(rx_b.try_recv().is_err());
+    }
+
+    #[test]
+    fn dispatch_event_preserves_peer_error_code_and_peer_id() {
+        let (evt_tx, mut evt_rx) = mpsc::unbounded_channel();
+        let (internal_tx, _internal_rx) = mpsc::unbounded_channel();
+        dispatch_event(
+            "phone-1",
+            ConnectMessage::ConnectError(ConnectError {
+                code: "unplayable".into(),
+                message: Some("Cannot play Apple Music track".into()),
+            }),
+            &evt_tx,
+            &internal_tx,
+        );
+        match evt_rx.try_recv().expect("peer error event") {
+            ConnectEvent::PeerError {
+                peer_id,
+                code,
+                message,
+            } => {
+                assert_eq!(peer_id, "phone-1");
+                assert_eq!(code, "unplayable");
+                assert_eq!(message.as_deref(), Some("Cannot play Apple Music track"));
+            }
+            other => panic!("expected PeerError, got {other:?}"),
+        }
     }
 }
